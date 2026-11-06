@@ -30,8 +30,8 @@ test('fetches FC27 CDN prices once per platform and shares concurrent requests',
   const [first, second] = await Promise.all([client.getPrices(['100'], 'console'), client.getPrices(['100'], 'console')]);
   assert.equal(first.get('100').price, 200);
   assert.equal(second.get('100').price, 200);
-  assert.equal(first.get('100'), second.get('100'), 'Concurrent lookups share the decoded map');
-  assert.equal((await client.getPrices(['100'], 'console')).get('100'), first.get('100'), 'Repeated IDs reuse decoded rows');
+  assert.equal(first.get('100').snapshotGeneration, second.get('100').snapshotGeneration, 'Concurrent callers share a validated generation');
+  assert.equal((await client.getPrices(['100'], 'console')).get('100').price, 200, 'Repeated IDs reuse the snapshot without fetching');
   assert.equal((await client.getPrices(['100'], 'pc')).get('100').price, 900);
   assert.equal(calls.length, 4);
   assert.ok(calls.every(url => url.startsWith('https://r2.fut.gg/27/')));
@@ -39,13 +39,17 @@ test('fetches FC27 CDN prices once per platform and shares concurrent requests',
 
 test('a malformed CDN blob is rejected and refetched on retry', async () => {
   let dynamicRequests = 0;
+  let clock = 0;
   const fetcher = async url => ({ ok: true, json: async () =>
     url.endsWith('manifest.json') ? { _version: 1, 'player-prices-index': 'abc', 'player-prices-ps5-dyn': 'def' } :
     url.includes('player-prices-index') ? { v: 2, id0: 100, d: [] } :
     (++dynamicRequests === 1 ? { v: 2, p: [], s: [] } : { v: 2, p: [200], s: [0] }),
   });
-  const client = createFutggPriceClient({ fetcher });
-  await assert.rejects(client.getPrices(['100']), /length/i);
+  const client = createFutggPriceClient({ fetcher, now: () => clock });
+  const rejected = (await client.getPrices(['100'])).get('100');
+  assert.equal(rejected.price, null);
+  assert.match(rejected.refreshError, /length/i);
+  clock += 5001; // Explicit cooldown, never a permanently cached missing-player result.
   assert.equal((await client.getPrices(['100'])).get('100').price, 200);
   assert.equal(dynamicRequests, 2);
 });
@@ -71,7 +75,8 @@ test('decoded markets refresh with manifest rotation without mixing platforms', 
   assert.equal(consolePrices.get('100').price, 200);
   assert.equal(pcPrices.get('100').price, 2000);
   assert.notEqual(consolePrices.get('100'), first);
-  assert.equal(consolePrices.get('100').priceUpdatedAt, '1970-01-01T00:00:02.000Z');
+  assert.equal(consolePrices.get('100').priceUpdatedAt, null);
+  assert.equal(consolePrices.get('100').snapshotPublishedAt, '1970-01-01T00:00:02.000Z');
   assert.equal(calls.filter(url => url.includes('player-prices-index')).length, 1);
   assert.equal(calls.filter(url => url.endsWith('manifest.json')).length, 2);
 });

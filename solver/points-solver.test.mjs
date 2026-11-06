@@ -34,3 +34,29 @@ test('never returns a batch for an invalid target or limit', () => {
   assert.equal(solvePointsChallenge({ players: [player('a', 100)], scoreRequirement: 0, selectionLimit: 30 }).ok, false);
   assert.equal(solvePointsChallenge({ players: [player('a', 100)], scoreRequirement: 100, selectionLimit: 0 }).selectedIds.length, 0);
 });
+test('partial batches follow the cheapest completion plan', () => {
+  const players = [player('expensive', 80, 75, 1000), ...[0, 1, 2].map(i => player('cheap' + i, 60, 75, 1))];
+  const first = solvePointsChallenge({ players, scoreRequirement: 180, selectionLimit: 2 });
+  assert.equal(first.complete, false);
+  assert.equal(first.completionReachable, true);
+  assert.ok(!first.selectedIds.includes('expensive'));
+  assert.equal(first.plannedTotalCost, 3);
+  const second = solvePointsChallenge({ players: players.filter(p => !first.selectedIds.includes(p.id)),
+    scoreRequirement: 180, submittedScore: first.selectedScore, selectionLimit: 2 });
+  assert.equal(second.complete, true);
+  assert.ok(!second.selectedIds.includes('expensive'));
+});
+test('equal-cost search keeps the exact-fit selection instead of overfilling', () => {
+  const players = [player('fifty', 50, 75, 1), player('forty', 40, 75, 1),
+    ...Array.from({ length: 9 }, (_, i) => player('pad' + i, 39 - i, 75, 1)), player('sixty', 60, 75, 2)];
+  const result = solvePointsChallenge({ players, scoreRequirement: 100, selectionLimit: 2 });
+  assert.equal(result.complete, true);
+  assert.equal(result.estimatedCost, 3);
+  assert.equal(result.selectedScore, 100);
+});
+test('allowed specials are preserved when base cards reach the same score', () => {
+  const special = { ...player('special', 100, 75), isSpecial: true };
+  const result = solvePointsChallenge({ players: [special, player('base1', 60, 75), player('base2', 60, 75)],
+    scoreRequirement: 100, selectionLimit: 3 });
+  assert.deepEqual(result.selectedIds.sort(), ['base1', 'base2']);
+});

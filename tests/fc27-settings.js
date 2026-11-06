@@ -18,6 +18,17 @@ const load = name => {
 };
 load('resolveSolverSettingsFromPreferences');
 load('filterPlayersBySolverPoolSettings');
+load('normalizePreferences');
+load('normalizeSolverSettingsInput');
+
+test('concept allowance defaults to ten and preserves a saved zero independently of pool toggles', () => {
+  const resolve = global => context.resolveSolverSettingsFromPreferences({ global: { solver: global } });
+  assert.equal(resolve({}).conceptPriceAllowancePercent, 10);
+  assert.equal(resolve({ conceptPriceAllowancePercent: 0 }).conceptPriceAllowancePercent, 0);
+  const normalized = context.normalizePreferences({ global: { solver: { conceptPriceAllowancePercent: 25 } } });
+  assert.equal(normalized.global.solver.conceptPriceAllowancePercent, 25);
+  assert.equal(context.normalizeSolverSettingsInput({ conceptPriceAllowancePercent: 101 }).conceptPriceAllowancePercent, 100);
+});
 
 test('all seven toggles honor global, challenge and session settings, including explicit false', () => {
   assert.equal(context.SOLVER_TOGGLE_FIELDS.length, 7);

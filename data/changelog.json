@@ -2,6 +2,43 @@
   "version": 1,
   "releases": [
     {
+      "version": "1.12.6",
+      "date": "2026-11-06",
+      "headline": "Faster buying and better lost-bid recovery",
+      "summary": "Refreshes each market search explicitly, removes storage delay after finding a listing and continues through bounded lost-bid recovery.",
+      "details": [
+        "Prepares durable, one-shot purchase permission before searching. Fresh listings can be bid on without waiting for extension storage, while unknown outcomes still block replacement purchases.",
+        "Uses native first-page search parameters, clears the market cache and alternates legal minimum-bid filters. A failed cache refresh stops that search instead of silently using results.",
+        "After two lost auctions at a price, the buyer can try the next currently observed tier under the same approved maximum. It never raises your maximum automatically or retries the same trade ID.",
+        "Allows up to six searches and 30 seconds of active acquisition time per unit, including storage and pacing. Shows search/time limit outcomes separately from missing listings and unknown purchases.",
+        "Adds per-row search and lost-bid counts plus a read-only console diagnostic helper for request criteria, returned trade IDs and response timing."
+      ]
+    },
+    {
+      "version": "1.12.5",
+      "date": "2026-11-05",
+      "headline": "Live concept price discovery and simpler buying",
+      "summary": "Check live listings or buy immediately under a clear maximum, with grouped quantities and purchase recovery.",
+      "details": [
+        "Replaces exact-price and increment ladders with Check prices and Buy selected. Live searches seek cheaper matching cards and never raise your maximum automatically.",
+        "A 10% price allowance is enabled by default, with global and session controls. Manual per-card maxima override it. Live observations never reset the reference used for that allowance.",
+        "Groups identical cards with quantities, lowest seen prices and observed basket estimates. Available purchases proceed while higher-limit exceptions wait for explicit approval.",
+        "Records each purchase intent in extension storage before bidding. Uncertain bids reserve their unit and amount, blocking replacements until a definitive result arrives. Confirmed purchases count even if the club move fails."
+      ]
+    },
+    {
+      "version": "1.12.4",
+      "date": "2026-11-05",
+      "headline": "Reliable player price snapshots",
+      "summary": "Keeps prices on the client with persistent console and PC snapshots, explicit feed age and resilient refreshes.",
+      "details": [
+        "Price requests share validated FUT.GG snapshots and restore the last good data after the extension worker restarts. Failed refreshes retain reference prices and show their age.",
+        "Catalog discovery and owned-card solving remain available during price outages. Concept costs use explicit eligible estimates, and incomplete values remain labelled as partial.",
+        "Console and PC quotes stay separate. Late responses cannot overwrite a replacement persona's buying session or newer limit edits.",
+        "Generated buying limits are revalidated before purchase attempts. Use latest feed regenerates defaults; Keep these limits adopts them as explicit user caps. Manual limits survive price refreshes."
+      ]
+    },
+    {
       "version": "1.12.3",
       "date": "2026-10-10",
       "headline": "Sequence solver set discovery fixes",

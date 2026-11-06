@@ -418,12 +418,6 @@
   const delay = (seconds) =>
     new Promise((resolve) => setTimeout(resolve, seconds * 1000));
   const delayMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const randomInt = (min, max) => {
-    const lo = Math.ceil(Number(min) || 0);
-    const hi = Math.floor(Number(max) || lo);
-    if (hi <= lo) return lo;
-    return lo + Math.floor(Math.random() * (hi - lo + 1));
-  };
   const delayAbortable = async (
     ms,
     shouldAbort = null,
@@ -611,10 +605,47 @@
       );
     });
 
+  // Read-only requests get a deadline so a non-emitting observable cannot
+  // hold the shared SBC queue. A timed-out read is reported as a failure; a
+  // late emission is ignored because the observer is detached. Never use
+  // this for mutations, where a timeout says nothing about the outcome.
+  const OBSERVABLE_READ_TIMEOUT_MS = 30000;
+  const observableReadToPromise = (
+    observable,
+    timeoutMs = OBSERVABLE_READ_TIMEOUT_MS,
+  ) =>
+    new Promise((resolve) => {
+      const owner = {};
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { observable?.unobserve?.(owner); } catch {}
+        resolve({ data: null, raw: null, error: "TIMEOUT", status: null,
+          success: false, timedOut: true });
+      }, Math.max(1000, Number(timeoutMs) || OBSERVABLE_READ_TIMEOUT_MS));
+      observable.observe(
+        owner,
+        (observer, { data, error, response, status, success }) => {
+          try { observer.unobserve(owner); } catch {}
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({
+            data: unwrapObservablePayload({ data, response }),
+            raw: { data: data ?? null, response: response ?? null },
+            error: error?.code,
+            status,
+            success,
+          });
+        },
+      );
+    });
+
   const searchClub = (criteria) =>
-    observableToPromise(services.Club.search(criteria));
+    observableReadToPromise(services.Club.search(criteria));
   const searchStorage = (criteria) =>
-    observableToPromise(services.Item.searchStorageItems(criteria));
+    observableReadToPromise(services.Item.searchStorageItems(criteria));
 
   const resolveItemPileEnum = () =>
     window?.ItemPile ??
@@ -1229,13 +1260,13 @@
   };
 
   const readCachedPlayerPrice = (playerId) => {
-    const key = playerId == null ? null : String(playerId).trim();
-    if (!key) return null;
-    const cached = playerPriceCache.get(key);
-    if (!cached || cached.error) return null;
-    const cachedAt = readNumeric(cached?.cachedAt) ?? 0;
-    if (Date.now() - cachedAt > PRICE_CACHE_TTL_MS) return null;
-    return cached;
+    const platform = getPricePlatform();
+    if (!platform || playerId == null) return null;
+    const cached = playerPriceCache.get(`futgg:27:${platform}:${String(playerId).trim()}`);
+    if (!cached) return null;
+    // Projection expiry asks the owner to revalidate; it never erases the quote.
+    return { ...cached, solverMarketCost: Date.now() < cached.eligibleUntil ? cached.solverMarketCost : null,
+      refreshNeeded: cached.refreshNeeded || Date.now() >= cached.nextRevalidateAt };
   };
 
   const formatCoinAmount = (value) => {
@@ -1249,24 +1280,23 @@
     return String(Math.round(n));
   };
 
-  const getPlayerPriceMeta = (playerId) => readCachedPlayerPrice(playerId);
 
   const isPlayerPriceLoading = (playerId) => {
-    const key = playerId == null ? null : String(playerId).trim();
-    return Boolean(
-      key &&
-      (playerPriceInFlightKeys.has(key) ||
-        playerPriceInFlightPromises.has(key)),
-    );
+    const key = `futgg:27:${getPricePlatform()}:${String(playerId)}`;
+    return playerPriceInFlightPromises.has(key);
   };
 
-  const getPlayerPriceLabel = (priceMeta) => {
-    if (priceMeta?.loading) return "Price loading";
-    if (!priceMeta) return "Price n/a";
-    if (priceMeta?.isExtinct) return "Extinct";
-    const price = readNumeric(priceMeta?.price);
-    if (price == null) return "Price n/a";
-    return `${formatCoinAmount(price)} coins`;
+  const getPlayerPriceLabel = (meta) => {
+    if (meta?.loading) return "Price loading";
+    if (!meta) return "Price unavailable";
+    if (meta.rewardKind) return ({ sbc: "SBC reward", objective: "Objective", "season-pass": "Season reward", token: "Token reward" })[meta.rewardKind] || "Reward";
+    if (meta.availability === "no-listings") return "No listings";
+    if (meta.availability === "unknown") return "Price unknown";
+    if (meta.price == null) return meta.refreshStatus === "failed" ? "Price unavailable" : "Price unknown";
+    const lastKnown = meta.refreshStatus === "failed" || Date.now() >= meta.nextRevalidateAt;
+    const publication = Date.parse(meta.snapshotPublishedAt);
+    const age = Number.isFinite(publication) ? Math.max(0, Math.floor((Date.now() - publication) / 60000)) : null;
+    return `${formatCoinAmount(meta.price)} coins · ${lastKnown ? "last known" : "feed"}${age == null ? " age unknown" : ` ${age}m`}`;
   };
 
   const getPlayerPriceHeatClass = (priceMeta) => {
@@ -1285,18 +1315,10 @@
   };
 
   const getEffectivePlayerPriceMeta = (rowOrId) => {
-    if (rowOrId && typeof rowOrId === "object") {
-      const id = rowOrId?.priceLookupId ?? rowOrId?.definitionId;
-      const cached = getPlayerPriceMeta(id);
-      if (cached) return cached;
-      const rowMeta = rowOrId?.priceMeta ?? null;
-      if (rowMeta && !rowMeta?.loading) return rowMeta;
-      return isPlayerPriceLoading(id) ? { loading: true } : null;
-    }
-    const id = rowOrId;
-    const meta = getPlayerPriceMeta(id);
-    if (meta) return meta;
-    return isPlayerPriceLoading(id) ? { loading: true } : null;
+    const id = rowOrId && typeof rowOrId === "object"
+      ? rowOrId.priceLookupId ?? rowOrId.definitionId : rowOrId;
+    // Detached row metadata cannot bypass the owner's context or refresh policy.
+    return readCachedPlayerPrice(id) || (isPlayerPriceLoading(id) ? { loading: true } : null);
   };
 
   const attachPricesToPreviewRows = (rows = []) => {
@@ -1314,6 +1336,7 @@
     let priced = 0;
     let extinct = 0;
     let missing = 0;
+    let stale = 0;
     for (const row of list) {
       const meta = getEffectivePlayerPriceMeta(row);
       if (!meta) {
@@ -1324,15 +1347,16 @@
         extinct += 1;
         continue;
       }
-      const price = readNumeric(meta?.price);
+      const price = meta.availability === "available" ? readNumeric(meta.price) : null;
       if (price == null) {
         missing += 1;
         continue;
       }
       total += price;
       priced += 1;
+      if (Date.now() >= meta.eligibleUntil) stale += 1;
     }
-    return { total, priced, extinct, missing, count: list.length };
+    return { total, priced, extinct, missing, stale, count: list.length, complete: priced === list.length && stale === 0 };
   };
 
   const appendPricePill = (container, priceMeta) => {
@@ -1342,6 +1366,7 @@
       priceMeta,
     )}`;
     pill.textContent = getPlayerPriceLabel(priceMeta);
+    pill.title = "FUT.GG reference price. Feed age is not an individual market check.";
     container.append(pill);
     return pill;
   };
@@ -1359,43 +1384,30 @@
     readNumeric(item?.buyNowPrice) ??
     null;
 
-  const roundMarketPriceStep = (value) => {
-    const price = readNumeric(value);
-    if (price == null || price <= 0) return null;
-    let step = 50;
-    if (price >= 100000) step = 1000;
-    else if (price >= 50000) step = 500;
-    else if (price >= 10000) step = 250;
-    else if (price >= 1000) step = 100;
-    return Math.max(200, Math.ceil(price / step) * step);
+
+
+
+  const getPricePlatform = () => {
+    const persona = typeof services !== "undefined" ? services?.User?.getUser?.()?.getSelectedPersona?.() : null;
+    return persona == null || typeof persona.isPC !== "boolean" ? null : persona.isPC ? "pc" : "console";
   };
 
-  const getPreviousMarketPriceStep = (value) => {
-    const price = readNumeric(value);
-    if (price == null || price <= 200) return 150;
-    let step = 50;
-    if (price > 100000) step = 1000;
-    else if (price > 50000) step = 500;
-    else if (price > 10000) step = 250;
-    else if (price > 1000) step = 100;
-    return Math.max(150, price - step);
+  const getPriceActionContext = () => {
+    const user = typeof services !== "undefined" ? services?.User?.getUser?.() : null;
+    const persona = user?.getSelectedPersona?.();
+    const key = `${user?.id ?? user?.nucleusId ?? ""}:${persona?.id ?? ""}:${getPricePlatform()}`;
+    if (priceActionPersona !== persona || priceActionKey !== key) {
+      priceActionPersona = persona; priceActionKey = key; priceActionEpoch += 1;
+    }
+    return { key, epoch: priceActionEpoch };
   };
 
-  const getNextMarketPriceStep = (value) => {
-    const price = readNumeric(value);
-    if (price == null || price <= 0) return 200;
-    let step = 50;
-    if (price >= 100000) step = 1000;
-    else if (price >= 50000) step = 500;
-    else if (price >= 10000) step = 250;
-    else if (price >= 1000) step = 100;
-    return roundMarketPriceStep(price + step);
+  const isPriceActionContextCurrent = (context) => {
+    const current = getPriceActionContext();
+    return context.key === current.key && context.epoch === current.epoch;
   };
 
-  const getPricePlatform = () =>
-    services?.User?.getUser?.()?.getSelectedPersona?.()?.isPC ? "pc" : "console";
-
-  const callPriceBridge = (ids = [], timeoutMs = PRICE_BRIDGE_TIMEOUT_MS) =>
+  const callPriceBridge = (ids = [], timeoutMs = PRICE_BRIDGE_TIMEOUT_MS, { platform = getPricePlatform(), operation = "read" } = {}) =>
     new Promise((resolve, reject) => {
       const requestId = crypto.randomUUID();
       const timer = setTimeout(
@@ -1421,7 +1433,8 @@
             type: PRICE_BRIDGE_REQUEST,
             requestId,
             ids: normalizePriceIdList(ids),
-            platform: getPricePlatform(),
+            platform,
+            operation,
             source: SOLVER_BRIDGE_SOURCE,
           },
           "*",
@@ -1473,200 +1486,120 @@
       }
     });
 
-  const requestPlayerPricesForIds = (ids = [], { onDone = null } = {}) => {
-    const normalized = normalizePriceIdList(ids);
-    const applyPriceResult = (result) => {
-      const prices =
-        result?.prices && typeof result.prices === "object"
-          ? result.prices
-          : {};
-      for (const [id, meta] of Object.entries(prices)) {
-        playerPriceCache.set(String(id), {
-          ...(meta && typeof meta === "object" ? meta : {}),
-          eaId: String(meta?.eaId ?? id),
-          cachedAt: readNumeric(meta?.cachedAt) ?? Date.now(),
-        });
-      }
-    };
-    const runBatch = async (batch, batchNumber, batchTotal) => {
-      for (const id of batch) playerPriceInFlightKeys.add(id);
-      try {
-        log("debug", "[EA Data] Price lookup batch start", {
-          batchNumber,
-          batchTotal,
-          count: batch.length,
-          ids: batch,
-        });
-        const result = await callPriceBridge(batch, PRICE_BRIDGE_TIMEOUT_MS);
-        applyPriceResult(result);
-        log("debug", "[EA Data] Price lookup batch complete", {
-          batchNumber,
-          batchTotal,
-          requestedCount: result?.requestedCount ?? batch.length,
-          fetchedCount: result?.fetchedCount ?? null,
-          returnedCount: Object.keys(result?.prices ?? {}).length,
-          errorCount: result?.errorCount ?? 0,
-        });
-        return result;
-      } catch (error) {
-        const message = error?.message || String(error);
-        const now = Date.now();
-        for (const id of batch) {
-          playerPriceCache.set(String(id), {
-            eaId: String(id),
-            price: null,
-            missing: true,
-            error: message,
-            cachedAt: now,
-          });
-        }
-        log("debug", "[EA Data] Price lookup batch failed", {
-          batchNumber,
-          batchTotal,
-          count: batch.length,
-          ids: batch,
-          message,
-        });
-        return {
-          requestedCount: batch.length,
-          fetchedCount: batch.length,
-          prices: {},
-          errorCount: 1,
-          errors: [{ ids: batch, message }],
-        };
-      } finally {
-        for (const id of batch) {
-          playerPriceInFlightKeys.delete(id);
-          playerPriceInFlightPromises.delete(id);
-        }
-      }
-    };
-
-    const run = async () => {
-      const uncached = normalized.filter((id) => !readCachedPlayerPrice(id));
-      if (!uncached.length) {
-        const combined = {
-          requestedCount: normalized.length,
-          fetchedCount: 0,
-          batchCount: 0,
-          errorCount: 0,
-          errors: [],
-        };
-        try {
-          if (typeof onDone === "function") onDone(combined);
-        } catch {}
-        return combined;
-      }
-      const results = [];
-      const errors = [];
-      const existingPromises = Array.from(
-        new Set(
-          uncached
-            .map((id) => playerPriceInFlightPromises.get(id))
-            .filter(Boolean),
-        ),
-      );
-      const newIds = uncached.filter(
-        (id) => !playerPriceInFlightPromises.has(id),
-      );
-      const batches = [];
-      for (
-        let index = 0;
-        index < newIds.length;
-        index += PRICE_BRIDGE_BATCH_SIZE
-      ) {
-        batches.push(newIds.slice(index, index + PRICE_BRIDGE_BATCH_SIZE));
-      }
-      const batchTotal = batches.length;
-      const workerCount = Math.min(
-        Math.max(1, PRICE_BRIDGE_MAX_CONCURRENT_BATCHES),
-        batchTotal,
-      );
-      let nextBatchIndex = 0;
-      const runWorker = async () => {
-        while (nextBatchIndex < batches.length) {
-          const batchIndex = nextBatchIndex;
-          nextBatchIndex += 1;
-          const batch = batches[batchIndex];
-          const batchNumber = batchIndex + 1;
-          const promise = runBatch(batch, batchNumber, batchTotal);
-          for (const id of batch) {
-            playerPriceInFlightPromises.set(id, promise);
-          }
-          const result = await promise;
-          results.push(result);
-          if ((readNumeric(result?.errorCount) ?? 0) > 0) {
-            errors.push(
-              ...(Array.isArray(result?.errors) ? result.errors : []),
-            );
-          }
-          if (
-            nextBatchIndex < batches.length &&
-            PRICE_BRIDGE_BATCH_DELAY_MS > 0
-          ) {
-            await delayMs(PRICE_BRIDGE_BATCH_DELAY_MS);
-          }
-        }
-      };
-      if (workerCount > 0) {
-        await Promise.all(
-          Array.from({ length: workerCount }, () => runWorker()),
-        );
-      }
-      const settled = await Promise.all(existingPromises);
-      for (const result of settled) {
-        results.push(result);
-        if ((readNumeric(result?.errorCount) ?? 0) > 0) {
-          errors.push(...(Array.isArray(result?.errors) ? result.errors : []));
-        }
-      }
-      const combined = {
-        requestedCount: normalized.length,
-        fetchedCount: uncached.length,
-        batchCount: results.length,
-        errorCount: errors.length,
-        errors,
-      };
-      if (errors.length) {
-        log(
-          "debug",
-          "[EA Data] Price lookup returned partial results",
-          combined,
-        );
-      }
-      try {
-        if (typeof onDone === "function") onDone(combined);
-      } catch {}
-      return combined;
-    };
-    return run().catch((error) => {
-      log("debug", "[EA Data] Price lookup failed", {
-        message: error?.message || String(error),
-        count: normalized.length,
-      });
-      throw error;
+  const callPurchaseReceiptBridge = (payload) => new Promise((resolve, reject) => {
+    const requestId = crypto.randomUUID();
+    const timer = setTimeout(() => {
+      purchaseBridgeRequests.delete(requestId);
+      reject(new Error("Purchase recovery storage did not respond"));
+    }, 8000);
+    purchaseBridgeRequests.set(requestId, {
+      resolve(value) { clearTimeout(timer); resolve(value); },
+      reject(error) { clearTimeout(timer); reject(new Error(error?.message || "Purchase recovery failed")); },
     });
+    try { window.postMessage({ type: PURCHASE_BRIDGE_REQUEST, requestId, payload, source: SOLVER_BRIDGE_SOURCE }, "*"); }
+    catch (error) { clearTimeout(timer); purchaseBridgeRequests.delete(requestId); reject(error); }
+  });
+
+  const requestPlayerPricesForIds = async (ids = [], { onDone = null, onUpdate = null } = {}) => {
+    const normalized = normalizePriceIdList(ids), platform = getPricePlatform();
+    const context = getPriceActionContext();
+    if (!platform || !normalized.length) return { requestedCount: normalized.length, errorCount: platform ? 0 : 1 };
+    const keyFor = id => `futgg:27:${platform}:${id}`;
+    const pending = [], newIds = [];
+    const repaint = () => {
+      if (isPriceActionContextCurrent(context)) { try { onUpdate?.(); } catch {} }
+    };
+    const apply = result => {
+      for (const [id, meta] of Object.entries(result?.prices || {})) {
+        if (meta?.platform !== platform || meta?.gameYear !== 27 || meta?.provider !== "futgg") continue;
+        playerPriceCache.delete(keyFor(id));
+        playerPriceCache.set(keyFor(id), meta);
+      }
+      while (playerPriceCache.size > 2000) playerPriceCache.delete(playerPriceCache.keys().next().value);
+      repaint();
+    };
+    for (const id of normalized) {
+      const key = keyFor(id), existing = playerPriceInFlightPromises.get(key), quote = playerPriceCache.get(key);
+      if (existing) pending.push(existing);
+      else if (!quote || (Date.now() >= (quote.retryAt || 0) &&
+          (quote.refreshNeeded || Date.now() >= quote.nextRevalidateAt))) newIds.push(id);
+    }
+    for (let offset = 0; offset < newIds.length; offset += PRICE_BRIDGE_BATCH_SIZE) {
+      const batch = newIds.slice(offset, offset + PRICE_BRIDGE_BATCH_SIZE);
+      const promise = (async () => {
+        try {
+          let result = await callPriceBridge(batch, PRICE_BRIDGE_TIMEOUT_MS, { platform, operation: "read" });
+          apply(result);
+          if (result.refreshNeeded && Date.now() >= (result.retryAt || 0)) {
+            result = await callPriceBridge(batch, PRICE_BRIDGE_TIMEOUT_MS, { platform, operation: "refresh" });
+            apply(result);
+          }
+          return result;
+        } catch (error) {
+          // Keep last-good values; request failure is never a missing-player result.
+          for (const id of batch) {
+            const key = keyFor(id), previous = playerPriceCache.get(key);
+            playerPriceCache.set(key, { ...previous, eaId: id, provider: "futgg", gameYear: 27, platform,
+              price: previous?.price ?? null, refreshStatus: "failed", refreshNeeded: true,
+              refreshError: error?.message || String(error), eligibleUntil: 0, solverMarketCost: null,
+              nextRevalidateAt: 0, retryAt: Date.now() + 5000 });
+          }
+          return { errorCount: 1, errors: [{ message: error?.message || String(error) }] };
+        }
+      })();
+      for (const id of batch) playerPriceInFlightPromises.set(keyFor(id), promise);
+      pending.push(promise.finally(() => {
+        for (const id of batch) if (playerPriceInFlightPromises.get(keyFor(id)) === promise)
+          playerPriceInFlightPromises.delete(keyFor(id));
+      }));
+    }
+    const results = await Promise.all(pending);
+    repaint();
+    // Large solves keep their own result projection even when the bounded UI
+    // cache evicts earlier batches. This projection is discarded after the solve.
+    const prices = Object.assign({}, ...results.map(result => result?.prices || {}));
+    for (const id of normalized) if (!prices[id] && playerPriceCache.has(keyFor(id))) prices[id] = playerPriceCache.get(keyFor(id));
+    const result = { prices, requestedCount: normalized.length,
+      errorCount: results.reduce((n, r) => n + (r?.errorCount || 0), 0) };
+    if (isPriceActionContextCurrent(context)) { try { onDone?.(result); } catch {} }
+    return result;
   };
 
-  const requestPlayerPricesForRows = (rows = [], options = {}) => {
-    const ids = (Array.isArray(rows) ? rows : [])
-      .map((row) => row?.priceLookupId ?? row?.definitionId)
-      .filter((id) => id != null);
-    return requestPlayerPricesForIds(ids, options);
+  const registerPriceSurface = (surface, ids, render) => {
+    if (!surface?.isConnected || typeof render !== "function") return;
+    const old = priceSurfaceDemands.get(surface);
+    priceSurfaceDemands.set(surface, {
+      ids: normalizePriceIdList([...(old?.ids || []), ...ids]).slice(-1000),
+      render, context: getPriceActionContext(),
+    });
+    if (!priceSurfaceTimer) priceSurfaceTimer = setTimeout(refreshVisiblePriceSurfaces, 60_000);
   };
 
-  const CONCEPT_BUY_PERCENTAGES = Object.freeze([95, 100, 110]);
-  const CONCEPT_BUY_MODE_EXACT = "exact";
-  const CONCEPT_BUY_MODE_INCREMENTAL = "incremental";
-  const CONCEPT_BUY_MODES = Object.freeze([
-    CONCEPT_BUY_MODE_EXACT,
-    CONCEPT_BUY_MODE_INCREMENTAL,
-  ]);
-  const CONCEPT_BUY_EXACT_LIMIT = 12;
-  const CONCEPT_BUY_EXACT_VISIBLE_LIMIT = 4;
-  const CONCEPT_BUY_INCREMENTAL_LIMIT = 48;
-  const CONCEPT_BUY_MARKET_DELAY_MIN_MS = 3000;
-  const CONCEPT_BUY_MARKET_DELAY_MAX_MS = 5000;
+  const refreshVisiblePriceSurfaces = async () => {
+    priceSurfaceTimer = null;
+    const demands = [];
+    for (const [surface, demand] of priceSurfaceDemands) {
+      if (!surface.isConnected || !isPriceActionContextCurrent(demand.context)) priceSurfaceDemands.delete(surface);
+      else demands.push([surface, demand]);
+    }
+    if (!document.hidden && demands.length) {
+      await requestPlayerPricesForIds(demands.flatMap(([, demand]) => demand.ids));
+      for (const [surface, demand] of demands) {
+        if (surface.isConnected && isPriceActionContextCurrent(demand.context)) {
+          try { demand.render(); } catch {}
+        }
+      }
+    }
+    if (priceSurfaceDemands.size) priceSurfaceTimer = setTimeout(refreshVisiblePriceSurfaces, 60_000);
+  };
+
+
+  const CONCEPT_DISCOVERY_MAX_SEARCHES = 6;
+  const CONCEPT_DISCOVERY_BUDGET_MS = 30000;
+  const CONCEPT_MARKET_MIN_GAP_MS = 3000;
+  const CONCEPT_ACQUISITION_ATTEMPTS = 6;
+  const CONCEPT_ACQUISITION_BUDGET_MS = 30000;
+  const CONCEPT_BID_TIMEOUT_MS = 12000;
   const conceptBuyerState = {
     overlay: null,
     challenge: null,
@@ -1679,6 +1612,12 @@
     stopping: false,
     reconciling: false,
     cancelToken: { cancelled: false },
+    allowancePercent: 10,
+    lastMarketRequestAt: 0,
+    marketSearchSerial: 0,
+    receipts: [],
+    context: null,
+    previousFocus: null,
   };
 
   const getConceptItemDefinitionId = (item) =>
@@ -1745,13 +1684,13 @@
       [];
     const rows = [];
     const seen = new Set();
-    for (const entry of Array.isArray(fieldPlayers) ? fieldPlayers : []) {
+    for (const [fieldIndex, entry] of (Array.isArray(fieldPlayers) ? fieldPlayers : []).entries()) {
       const item = entry?.item ?? entry?.getItem?.() ?? entry?._item ?? entry;
       if (!isConceptSquadItem(item)) continue;
       const definitionId = getConceptItemDefinitionId(item);
       if (definitionId == null) continue;
       const slotIndex =
-        readNumeric(entry?.index ?? entry?.slotIndex) ?? rows.length;
+        readNumeric(entry?.index ?? entry?.slotIndex) ?? fieldIndex;
       const key = `${slotIndex}:${definitionId}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1760,66 +1699,155 @@
     return rows;
   };
 
-  const calculateConceptBuyPrices = (basePrice) => {
-    const price = readNumeric(basePrice);
-    if (price == null || price <= 0) return [null, null, null];
-    return CONCEPT_BUY_PERCENTAGES.map((pct) =>
-      roundMarketPriceStep((price * pct) / 100),
-    );
-  };
-
-  const normalizeConceptBuyMode = (mode) =>
-    CONCEPT_BUY_MODES.includes(mode) ? mode : CONCEPT_BUY_MODE_EXACT;
-
-  const getMarketPriceStepSize = (value) => {
+  const floorConceptBuyPrice = (value) => {
     const price = readNumeric(value);
-    if (price == null || price <= 0) return 50;
-    if (price >= 100000) return 1000;
-    if (price >= 50000) return 500;
-    if (price >= 10000) return 250;
-    if (price >= 1000) return 100;
-    return 50;
+    if (price == null || price < 200 || price > 15000000) return null;
+    const step = price >= 100000 ? 1000 : price >= 50000 ? 500 : price >= 10000 ? 250 : price >= 1000 ? 100 : 50;
+    return Math.floor(price / step) * step;
   };
 
-  const normalizeConceptBuyPrices = (prices = [], { limit = 6 } = {}) => {
-    const out = [];
-    const seen = new Set();
-    for (const raw of Array.isArray(prices) ? prices : []) {
-      const price = roundMarketPriceStep(raw);
-      if (price == null || price <= 0) continue;
-      const key = String(price);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(price);
-      if (out.length >= limit) break;
+  const normalizeConceptAllowance = (value) => {
+    const n = readNumeric(value);
+    return n != null && n >= 0 && n <= 100 ? Math.round(n) : 10;
+  };
+
+  const getConceptAuctionId = (item) => {
+    try {
+      const value = item?._auction?.tradeId ?? item?.auction?.tradeId ??
+        item?.getAuctionData?.()?.tradeId ?? item?.tradeId;
+      return value != null && String(value) !== "0" && String(value).length > 0 && String(value).length <= 128 ? String(value) : null;
+    } catch { return null; }
+  };
+
+  const getConceptBuyerGroups = (rows = conceptBuyerState.rows) => {
+    const groups = new Map();
+    for (const row of rows) {
+      const key = String(row.definitionId);
+      if (!groups.has(key)) groups.set(key, { definitionId: row.definitionId, name: row.name, rows: [] });
+      groups.get(key).rows.push(row);
     }
-    return out;
+    return Array.from(groups.values());
   };
 
-  const normalizeConceptExactPrices = (prices = []) =>
-    normalizeConceptBuyPrices(prices, { limit: CONCEPT_BUY_EXACT_LIMIT });
+  const isConceptMarketFatalError = (error) =>
+    ["401", "403", "429", "475"].includes(String(error)) || /auth|captcha|throttl|rate.limit/i.test(String(error));
 
-  const normalizeConceptIncrementValue = (value, fallback = 250) => {
-    const raw = readNumeric(value);
-    const base = raw == null || raw <= 0 ? fallback : raw;
-    for (const step of [50, 100, 250, 500, 1000]) {
-      if (base <= step) return step;
+  const isConceptBuyerTokenCurrent = (token) => Boolean(token && !token.cancelled &&
+    conceptBuyerState.cancelToken === token && conceptBuyerState.rows === token.rows &&
+    isPriceActionContextCurrent(token.context));
+
+  const stopConceptBuyerOperation = () => {
+    conceptBuyerState.cancelToken.cancelled = true;
+    conceptBuyerState.cancelToken.controller?.abort();
+    conceptBuyerState.stopping = true;
+    updateConceptBuyerSummary();
+  };
+
+  const waitConceptMarketTurn = async (token, deadline = Infinity) => {
+    if (!isConceptBuyerTokenCurrent(token)) return false;
+    const wait = Math.max(0, (conceptBuyerState.lastMarketRequestAt || 0) + CONCEPT_MARKET_MIN_GAP_MS - Date.now());
+    if (Date.now() + wait >= deadline) return false;
+    if (wait) await new Promise(resolve => {
+      const signal = token.controller.signal;
+      const finish = () => { clearTimeout(timer); signal.removeEventListener("abort", finish); resolve(); };
+      const timer = setTimeout(finish, wait);
+      signal.addEventListener("abort", finish, { once: true });
+    });
+    if (!isConceptBuyerTokenCurrent(token) || Date.now() >= deadline) return false;
+    conceptBuyerState.lastMarketRequestAt = Date.now();
+    return true;
+  };
+
+  const observeConceptMarketRequest = (factory, { signal = null, timeoutMs = 10000, onLate = null } = {}) =>
+    new Promise(resolve => {
+      let settled = false, observable = null, observerRef = null;
+      const owner = {};
+      const detach = () => { try { (observerRef || observable)?.unobserve?.(owner); } catch {} };
+      const finish = result => {
+        if (settled) return;
+        settled = true; clearTimeout(timer); signal?.removeEventListener("abort", abort);
+        if (!onLate) detach();
+        resolve(result);
+      };
+      const abort = () => finish({ error: "cancelled", success: false });
+      const timer = setTimeout(() => finish({ error: "timeout", timedOut: true }), Math.max(1, timeoutMs));
+      if (signal?.aborted) { abort(); return; }
+      signal?.addEventListener("abort", abort, { once: true });
+      try {
+        observable = factory();
+        observable.observe(owner, (observer, raw = {}) => {
+          observerRef = observer;
+          const result = { data: unwrapObservablePayload({ data: raw.data, response: raw.response }),
+            error: raw.error?.code ?? raw.error?.status ?? raw.error?.message ?? raw.error ?? null,
+            status: raw.status, success: raw.success,
+            httpStatus: raw.httpStatus ?? raw.statusCode ?? raw.error?.httpStatus ?? null };
+          if (settled) { detach(); if (onLate) void onLate(result).catch(() => {}); return; }
+          finish(result); detach();
+        });
+      } catch (error) { finish({ error: error?.message || String(error), uncertain: Boolean(onLate) }); }
+    });
+
+  const createConceptDiscoveryPlan = ({ anchor = null, quantity = 1 } = {}) => {
+    const needed = Math.max(1, Math.floor(quantity));
+    let cap = floorConceptBuyPrice(anchor) || 0, searches = 0, done = false, unrestricted = cap === 0, best = null;
+    const visited = new Set();
+    return {
+      next: () => done || searches >= CONCEPT_DISCOVERY_MAX_SEARCHES ? null : cap,
+      accept(page) {
+        if (done) return;
+        searches++; visited.add(cap);
+        const prices = page.items.map(getAuctionBuyNowPrice).sort((a, b) => a - b);
+        if (prices.length) {
+          const seen = Math.min(needed, prices.length), unitPrice = prices[seen - 1];
+          const observation = { observedAt: page.observedAt, lowestSeen: prices[0], unitPrice,
+            seen, requested: needed, basketEstimate: prices.slice(0, seen).reduce((a, b) => a + b, 0),
+            searches, completeQuantity: seen >= needed };
+          if (!best || seen > best.seen || (seen === best.seen && unitPrice <= best.unitPrice)) best = observation;
+        }
+        if ((!prices.length || prices.length < needed) && !unrestricted) { unrestricted = true; cap = 0; return; }
+        if (!prices.length) { done = true; return; }
+        const next = prices[Math.min(needed, prices.length) - 1];
+        if (page.rawCount >= 21 && next > 0 && !visited.has(next)) cap = next;
+        else done = true;
+      },
+      result: () => best ? { ...best, searches, status: "observed" } : { status: "none", searches, seen: 0, requested: needed },
+    };
+  };
+
+  const discoverConceptGroupPrice = async (group, token, { excluded = new Set() } = {}) => {
+    const pending = group.rows.filter(row => !isConceptBuyerTerminalStatus(row.status));
+    const representative = pending[0] || group.rows[0];
+    const plan = createConceptDiscoveryPlan({ quantity: Math.max(1, pending.length),
+      anchor: representative.discovery?.unitPrice ?? representative.referencePrice });
+    const deadline = Date.now() + CONCEPT_DISCOVERY_BUDGET_MS;
+    while (plan.next() !== null && isConceptBuyerTokenCurrent(token) && Date.now() < deadline) {
+      const result = await searchConceptTransferMarket(representative, plan.next(), { token, deadline, excluded });
+      if (!isConceptBuyerTokenCurrent(token)) return { status: "cancelled" };
+      if (result.error) return { ...plan.result(), error: result.error, fatal: isConceptMarketFatalError(result.error) };
+      plan.accept(result);
     }
-    return Math.ceil(base / 1000) * 1000;
+    return plan.result();
   };
 
-  const resetConceptBuyerRowAfterPlanChange = (row) => {
-    if (!row) return;
-    if (isConceptBuyerTerminalStatus(row.status)) return;
-    row.market = "Not checked";
-    row.marketCheckedMaxBuy = null;
-    row.lastAttemptPlan = null;
-    row.status = row.enabled ? "Ready" : "Skipped";
-    row.message = "";
+  const applyConceptDiscovery = (group, observation) => {
+    for (const row of group.rows) {
+      if (isConceptBuyerTerminalStatus(row.status)) continue;
+      row.discovery = observation;
+      row.suggestedMax = observation.unitPrice || null;
+      row.market = observation.status === "observed" ? `${observation.seen}/${observation.requested} seen` : "None seen";
+      row.status = observation.error ? "Check failed" : observation.status === "observed" ? "Checked" : "None seen";
+      row.message = observation.error ? String(observation.error) : "";
+    }
   };
+
+
+
+
+
+
 
   const isConceptBuyerTerminalStatus = (status) =>
-    status === "Bought" || status === "Owned";
+    status === "Bought" || status === "Owned" || status === "Unconfirmed";
 
   const isConceptBuyerRowLocked = (row) =>
     conceptBuyerState.buying ||
@@ -1837,101 +1865,10 @@
     } catch {}
   };
 
-  const buildConceptIncrementalCaps = ({
-    startPrice,
-    maxPrice,
-    increment,
-  } = {}) => {
-    const start = roundMarketPriceStep(startPrice);
-    const max = roundMarketPriceStep(maxPrice);
-    if (start == null || max == null || start <= 0 || max <= 0) return [];
-    if (start > max) return [];
-    const step = normalizeConceptIncrementValue(
-      increment,
-      getMarketPriceStepSize(start),
-    );
-    const caps = [];
-    let current = start;
-    for (
-      let guard = 0;
-      guard < CONCEPT_BUY_INCREMENTAL_LIMIT && current <= max;
-      guard += 1
-    ) {
-      caps.push(current);
-      let next = roundMarketPriceStep(current + step);
-      if (next == null || next <= current) next = getNextMarketPriceStep(current);
-      if (next == null || next <= current) break;
-      current = next;
-    }
-    return caps;
-  };
 
-  const buildConceptBuyerAttemptPlan = (row) => {
-    const mode = normalizeConceptBuyMode(row?.buyMode);
-    if (mode === CONCEPT_BUY_MODE_INCREMENTAL) {
-      const caps = buildConceptIncrementalCaps({
-        startPrice: row?.incrementStartPrice,
-        maxPrice: row?.incrementMaxPrice,
-        increment: row?.incrementStep,
-      });
-      return {
-        mode,
-        attempts: caps.map((cap, index) => ({
-          kind: CONCEPT_BUY_MODE_INCREMENTAL,
-          index,
-          label: `Cap ${formatCoins(cap)}`,
-          searchMaxBuy: cap,
-          cap,
-          exactPrice: null,
-        })),
-        error: caps.length ? null : "invalid_incremental_range",
-      };
-    }
-    const prices = normalizeConceptExactPrices(row?.exactPrices ?? row?.buyPrices);
-    return {
-      mode: CONCEPT_BUY_MODE_EXACT,
-      attempts: prices.map((price, index) => ({
-        kind: CONCEPT_BUY_MODE_EXACT,
-        index,
-        label: `Exact ${formatCoins(price)}`,
-        searchMaxBuy: price,
-        cap: price,
-        exactPrice: price,
-      })),
-      error: prices.length ? null : "invalid_exact_prices",
-    };
-  };
 
-  const getConceptBuyerAttemptPlanSummary = (row) => {
-    const plan = buildConceptBuyerAttemptPlan(row);
-    const count = plan.attempts.length;
-    if (!count) return "No valid attempts";
-    if (plan.mode === CONCEPT_BUY_MODE_INCREMENTAL) {
-      const first = plan.attempts[0]?.cap;
-      const last = plan.attempts[count - 1]?.cap;
-      return `${count} cap${count === 1 ? "" : "s"} from ${formatCoins(first)} to ${formatCoins(last)}`;
-    }
-    return `${count} exact price${count === 1 ? "" : "s"}`;
-  };
 
-  const logConceptBuyerEvent = (action, details = {}) => {
-    try {
-      log("debug", "[EA Data] Concept buyer", {
-        stage: "concept_buyer",
-        action,
-        ...details,
-      });
-    } catch {
-      try {
-        console.log("[EA Data] Concept buyer", { action, ...details });
-      } catch {}
-    }
-  };
 
-  const getConceptBuyPriceInputValue = (price) => {
-    const value = readNumeric(price);
-    return value == null ? "" : String(Math.round(value));
-  };
 
   const getPlayerFromLookup = (playerById = null, id = null) => {
     if (id == null || !playerById) return null;
@@ -1965,6 +1902,44 @@
         resolvePositionNameForSolver(readNumeric(player?.preferredPositionId)),
     ) ?? null;
 
+  const getConceptPurchaseOwnerId = (challenge = null, entry = null) => {
+    if (entry) {
+      if (!entry.conceptPurchaseOwnerId) entry.conceptPurchaseOwnerId = `plan:${crypto.randomUUID()}`;
+      return entry.conceptPurchaseOwnerId;
+    }
+    if (challenge?.id != null) return `squad:${challenge.setId ?? "?"}:${challenge.id}`;
+    if (challenge && !challenge.conceptPurchaseOwnerId) challenge.conceptPurchaseOwnerId = `squad:${crypto.randomUUID()}`;
+    return challenge?.conceptPurchaseOwnerId || `squad:${crypto.randomUUID()}`;
+  };
+
+  // Observe the native submit too, so completing a repeatable SBC outside an
+  // automation run closes its previous single-squad purchase allocation.
+  const hookConceptPurchaseSubmission = () => {
+    const service = typeof services !== "undefined" ? services?.SBC : null;
+    const original = service?.submitChallenge;
+    if (typeof original !== "function") return false;
+    if (original.__eaDataPurchaseCompletion) return true;
+    const wrapped = function (challenge, ...args) {
+      let completion = null;
+      try { completion = { action: "complete", contextKey: getPriceActionContext().key,
+        ownerIds: [getConceptPurchaseOwnerId(challenge)], before: Date.now() }; } catch {}
+      const response = original.call(this, challenge, ...args);
+      try {
+        const owner = {};
+        response?.observe?.(owner, (observer, result) => {
+          if (result?.success !== true && result?.success !== false && !result?.error) return;
+          try { (observer || response)?.unobserve?.(owner); } catch {}
+          if (result?.success === true && !result?.error && completion) void callPurchaseReceiptBridge(completion).catch(error =>
+            log("debug", "[EA Data] Native purchase allocation completion pending", error));
+        });
+      } catch {}
+      return response;
+    };
+    Object.defineProperty(wrapped, "__eaDataPurchaseCompletion", { value: true });
+    service.submitChallenge = wrapped;
+    return true;
+  };
+
   const collectConceptEntriesFromSolverPlans = ({
     mode = "solver",
     entries = [],
@@ -1975,6 +1950,7 @@
     for (let entryIndex = 0; entryIndex < list.length; entryIndex += 1) {
       const entry = list[entryIndex];
       if (!entry || typeof entry !== "object") continue;
+      const purchaseOwnerId = getConceptPurchaseOwnerId(null, entry);
       const solutionIds = Array.isArray(entry?.solutionIds)
         ? entry.solutionIds
         : [];
@@ -2041,7 +2017,8 @@
             playerById,
             challengeId,
             challengeName,
-            occurrenceKey: `${mode}:${challengeId ?? "?"}:${entryIndex}:${solutionIndex}:${definitionId}`,
+            purchaseOwnerId,
+            occurrenceKey: `${purchaseOwnerId}:${slotIndex}:${definitionId}`,
           },
         });
       }
@@ -2049,13 +2026,14 @@
     return out;
   };
 
-  const makeConceptBuyerRows = (conceptEntries = []) =>
+  const makeConceptBuyerRows = (conceptEntries = [], ownerId = null) =>
     conceptEntries.map(
       (
         { item, definitionId, slotIndex, name, position, solverId, source },
         index,
       ) => ({
-        id: `${slotIndex}:${definitionId}:${index}`,
+        id: source?.occurrenceKey || `${ownerId}:${slotIndex}:${definitionId}`,
+        ownerId: source?.purchaseOwnerId || ownerId,
         item,
         definitionId,
         slotIndex,
@@ -2066,14 +2044,13 @@
         position: sanitizeDisplayText(position) ?? getConceptItemPosition(item),
         price: null,
         priceMissing: true,
-        buyMode: CONCEPT_BUY_MODE_EXACT,
-        exactPrices: [],
-        buyPrices: [],
-        incrementStartPrice: null,
-        incrementMaxPrice: null,
-        incrementStep: null,
-        expandedAttempts: false,
-        lastAttemptPlan: null,
+        priceLimitOrigin: "unset",
+        priceEditRevision: 0,
+        referencePrice: null,
+        maxBuyPrice: null,
+        discovery: null,
+        suggestedMax: null,
+        receiptId: null,
         market: "Not checked",
         status: "Ready",
         message: "",
@@ -2088,117 +2065,142 @@
     row.message = message;
   };
 
-  const buildTransferMarketSearchCriteria = (
-    definitionId,
-    maxBuy,
-    options = {},
-  ) => {
-    const CriteriaCtor =
-      window?.UTSearchCriteriaDTO ?? globalThis?.UTSearchCriteriaDTO;
-    if (typeof CriteriaCtor !== "function") {
-      throw new Error("UTSearchCriteriaDTO is unavailable.");
-    }
-    const SearchTypeRef = window?.SearchType ?? globalThis?.SearchType ?? {};
-    const SearchCategoryRef =
-      window?.SearchCategory ?? globalThis?.SearchCategory ?? {};
-    const criteria = new CriteriaCtor();
-    criteria.type = SearchTypeRef.PLAYER ?? "player";
-    criteria.category = SearchCategoryRef.ANY ?? "any";
-    criteria.defId = [definitionId];
-    criteria.maxBuy = maxBuy;
-    const exactPrice = readNumeric(options?.exactPrice);
-    if (exactPrice != null && exactPrice > 0) {
-      criteria.minBuy = exactPrice;
-      criteria.maxBuy = exactPrice;
-    }
-    criteria.minBid = roundMarketPriceStep(
-      randomInt(0, getPreviousMarketPriceStep(Math.min(maxBuy, 300))),
-    );
+  const buildTransferMarketSearchCriteria = (definitionId, maxBuy, minBid = 0) => {
+    const Criteria = window?.UTSearchCriteriaDTO ?? globalThis?.UTSearchCriteriaDTO;
+    if (typeof Criteria !== "function") throw new Error("EA market search is unavailable");
+    const criteria = new Criteria();
+    criteria.type = window?.SearchType?.PLAYER ?? "player"; criteria._type = criteria.type;
+    criteria.category = window?.SearchCategory?.ANY ?? "any";
+    criteria.defId = [definitionId]; criteria.count = 21; criteria.start = 0; criteria.offset = 0;
+    criteria.maxBuy = maxBuy; criteria.minBuy = 0; criteria.minBid = minBid;
     return criteria;
   };
 
-  const searchConceptTransferMarket = async (row, maxBuy, options = {}) => {
-    const definitionId = readNumeric(row?.definitionId);
-    const cap = readNumeric(maxBuy);
-    const exactPrice = readNumeric(options?.exactPrice);
-    if (definitionId == null || cap == null || cap <= 0) {
-      return { items: [], error: "invalid_price" };
-    }
-    if (typeof services?.Item?.searchTransferMarket !== "function") {
-      return { items: [], error: "market_unavailable" };
-    }
+  const isConceptAuctionAvailable = (item) => {
     try {
-      services.Item.clearTransferMarketCache?.();
-    } catch {}
-    const criteria = buildTransferMarketSearchCriteria(definitionId, cap, {
-      exactPrice,
-    });
-    const result = await observableToPromise(
-      services.Item.searchTransferMarket(criteria, 1),
-    );
-    if (result?.error || result?.success === false) {
-      return {
-        items: [],
-        error: result?.error ?? result?.status ?? "search_failed",
-      };
-    }
-    const items =
-      result?.data?.items ??
-      result?.data?.data?.items ??
-      result?.items ??
-      result?.response?.items ??
-      [];
-    const list = (Array.isArray(items) ? items : [])
-      .map((item) => ({ item, buyNowPrice: getAuctionBuyNowPrice(item) }))
-      .filter(
-        (entry) =>
-          entry.buyNowPrice != null &&
-          entry.buyNowPrice > 0 &&
-          entry.buyNowPrice <= cap &&
-          (exactPrice == null || entry.buyNowPrice === exactPrice),
-      )
-      .sort((a, b) => a.buyNowPrice - b.buyNowPrice)
-      .map((entry) => entry.item);
-    return { items: list, error: null };
+      const auction = item?.getAuctionData?.() ?? item?._auction ?? item?.auction;
+      if (!auction) return false;
+      const sold = typeof auction.isSold === "function" ? auction.isSold() : auction.isSold;
+      const expired = typeof auction.isExpired === "function" ? auction.isExpired() : auction.isExpired;
+      const active = typeof auction.isActiveTrade === "function" ? auction.isActiveTrade() : auction.isActiveTrade;
+      if (sold === true || expired === true || active === false) return false;
+      if (["closed", "expired", "sold"].includes(auction.tradeState)) return false;
+      const remaining = auction.getSecondsRemaining?.() ?? auction.secondsRemaining;
+      return remaining == null || Number(remaining) > 0;
+    } catch { return false; }
   };
 
-  const buyTransferMarketItem = async (item) => {
-    const buyNowPrice = getAuctionBuyNowPrice(item);
-    if (buyNowPrice == null || buyNowPrice <= 0) {
-      return { success: false, error: "invalid_buy_now_price" };
+  const getConceptAcquisitionCandidate = (items, losses) => {
+    const leastLosses = Math.min(...items.map(item => losses.get(getAuctionBuyNowPrice(item)) || 0));
+    return items.find(item => (losses.get(getAuctionBuyNowPrice(item)) || 0) < 2) ||
+      items.find(item => (losses.get(getAuctionBuyNowPrice(item)) || 0) === leastLosses) || null;
+  };
+
+  const classifyConceptBidResult = (result) => {
+    const code = String(result.error ?? result.status ?? "");
+    const http = Number(result.httpStatus);
+    if (result.success === true && !result.error && !(http >= 400)) return { outcome: "confirmed" };
+    // A timeout, contradictory callback or server error cannot release a bid.
+    const known = ["426", "461", "475", "478", "470", "473", "458", "494", "491", "474", "468", "442", "462", "476", "479", "480", "460", "463", "465", "489", "490", "401", "403", "429", "512", "521"];
+    if (result.success !== false || !known.includes(code) || http >= 500) return { outcome: "unknown" };
+    // Retry the loss response established in this buyer's live acceptance.
+    const retryable = code === "461" && ![401, 429].includes(http);
+    return { outcome: "rejected", retryable, code,
+      fatal: [401, 429].includes(http) || (!retryable && isConceptMarketFatalError(code)) };
+  };
+
+  const searchConceptTransferMarket = async (row, maxBuy, { token, deadline = Infinity, excluded = new Set() } = {}) => {
+    const definitionId = Number(row?.definitionId);
+    if (!Number.isSafeInteger(definitionId) || definitionId <= 0 || (maxBuy !== 0 && !floorConceptBuyPrice(maxBuy)))
+      return { items: [], error: "Invalid player or maximum" };
+    if (!(await waitConceptMarketTurn(token, deadline))) return { items: [], error: isConceptBuyerTokenCurrent(token) ? "time_limit" : "cancelled" };
+    try {
+      if (typeof services.Item.clearTransferMarketCache !== "function") throw Error("Cache refresh is unavailable");
+      services.Item.clearTransferMarketCache();
+    } catch (error) { return { items: [], error: `Cannot refresh market results: ${error.message}`, fatal: true }; }
+    if (!isConceptBuyerTokenCurrent(token)) return { items: [], error: "cancelled" };
+    const sequence = conceptBuyerState.marketSearchSerial = (conceptBuyerState.marketSearchSerial || 0) + 1;
+    const minBid = sequence % 2 ? 0 : 150, startedAt = Date.now();
+    const diagnostics = { sequence, maxBuy, minBid, startedAt, cacheCleared: true };
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const result = await observeConceptMarketRequest(
+      () => services.Item.searchTransferMarket(buildTransferMarketSearchCriteria(definitionId, maxBuy, minBid), 1),
+      { signal: token.controller.signal, timeoutMs: Math.min(10000, remainingMs) });
+    const error = result.timedOut && remainingMs <= 10000 ? "time_limit" : result.error;
+    diagnostics.receivedAt = Date.now(); diagnostics.error = error || null;
+    diagnostics.nativeStatus = result.status ?? null; diagnostics.httpStatus = result.httpStatus;
+    if (error || result.success !== true || Number(result.httpStatus) >= 400)
+      return { items: [], error: error || result.status || result.httpStatus || "Market search failed", diagnostics };
+    const data = result.data;
+    const raw = data?.items ?? data?.data?.items ?? data?.response?.items ?? [];
+    if (!Array.isArray(raw)) return { items: [], error: "Invalid market response", diagnostics };
+    diagnostics.tradeIds = raw.map(getConceptAuctionId).filter(Boolean).slice(0, 21);
+    diagnostics.prices = raw.map(getAuctionBuyNowPrice).filter(price => price > 0).slice(0, 21);
+    const seen = new Set(), items = [];
+    let rawCount = 0;
+    for (const item of raw) {
+      const price = getAuctionBuyNowPrice(item), id = Number(item?.definitionId ?? item?._definitionId);
+      const tradeId = getConceptAuctionId(item);
+      if (!id && !price && !tradeId) continue; // EA empty-page padding.
+      rawCount++;
+      if (id !== definitionId || !tradeId || !Number.isSafeInteger(price) || floorConceptBuyPrice(price) !== price ||
+          (maxBuy > 0 && price > maxBuy)) return { items: [], error: "Unexpected exact-player market data", diagnostics };
+      if (!isConceptAuctionAvailable(item) || seen.has(tradeId) || excluded.has(tradeId)) continue;
+      seen.add(tradeId); items.push(item);
     }
-    if (typeof services?.Item?.bid !== "function") {
-      return { success: false, error: "bid_unavailable" };
+    items.sort((a, b) => getAuctionBuyNowPrice(a) - getAuctionBuyNowPrice(b));
+    return { items, rawCount, observedAt: Date.now(), endOfList: data?.endOfList ?? null, error: null,
+      diagnostics: { ...diagnostics, eligibleTradeIds: items.map(getConceptAuctionId) } };
+  };
+
+  const releaseConceptPurchasePermit = (permit, context) => {
+    if (permit.consumed) throw Error("A dispatched permission cannot be released without an outcome");
+    return callPurchaseReceiptBridge({ action: "settle", contextKey: context.key, id: permit.id, status: "rejected" });
+  };
+
+  const buyTransferMarketItem = async (item, { guard = () => true, context, permit, deadline = Infinity } = {}) => {
+    const amount = getAuctionBuyNowPrice(item), tradeId = getConceptAuctionId(item);
+    const maximum = permit?.maximum ?? permit?.amount;
+    if (!permit || permit.replayed || permit.consumed)
+      return { uncertain: true, receipt: permit, amount: maximum, error: "Purchase permission requires recovery before retrying." };
+    // Permission was persisted before search. Nothing external is awaited from
+    // validating the returned native item to calling EA's bid method.
+    if (!guard() || Date.now() >= deadline || !isConceptAuctionAvailable(item) || !tradeId ||
+        floorConceptBuyPrice(amount) !== amount || amount > maximum ||
+        Number(item?.definitionId) !== permit.definitionId) {
+      try { const receipt = await releaseConceptPurchasePermit(permit, context);
+        return { success: false, receipt, error: "Listing changed or buying stopped before dispatch.", retryable: guard() }; }
+      catch { return { uncertain: true, receipt: permit, amount: maximum, error: "Purchase permission release is unconfirmed." }; }
     }
-    const bidResult = await observableToPromise(
-      services.Item.bid(item, buyNowPrice),
-    );
-    if (bidResult?.error || bidResult?.success === false) {
-      return {
-        success: false,
-        error: bidResult?.error === 461 ? "lost_bid" : "bid_failed",
-      };
+    const purchase = { tradeId, amount, itemId: item.id ?? null };
+    const settle = status => callPurchaseReceiptBridge({ action: "settle", contextKey: context.key,
+      id: permit.id, status, purchase });
+    const late = async result => {
+      const classified = classifyConceptBidResult(result);
+      if (classified.outcome !== "unknown") await settle(classified.outcome);
+    };
+    permit.consumed = true;
+    const bidStartedAt = Date.now();
+    const result = await observeConceptMarketRequest(() => services.Item.bid(item, amount),
+      { timeoutMs: Math.min(CONCEPT_BID_TIMEOUT_MS, Math.max(1, deadline - Date.now())), onLate: late });
+    const classified = classifyConceptBidResult(result);
+    let receipt = { ...permit, ...purchase }, receiptPending = false;
+    try { receipt = await settle(classified.outcome === "unknown" ? "pending" : classified.outcome); }
+    catch { receiptPending = true; }
+    if (classified.outcome !== "confirmed") {
+      if (classified.outcome === "unknown" || receiptPending)
+        return { uncertain: true, receipt, amount: maximum, bidStartedAt, error: "Purchase outcome unknown. Do not buy a replacement." };
+      return { success: false, receipt, bidStartedAt, error: classified.code, retryable: classified.retryable, fatal: classified.fatal };
     }
-    const ItemPile = resolveItemPileEnum();
-    const clubPile = ItemPile.CLUB ?? 7;
     let moveError = null;
-    try {
-      const moveResult = await observableToPromise(
-        services.Item.move(item, clubPile),
-      );
-      if (moveResult?.error || moveResult?.success === false) {
-        moveError = String(moveResult?.error ?? moveResult?.status ?? "move_failed");
-      }
-    } catch (error) {
-      moveError = String(error?.message ?? error);
-    }
-    try {
-      clearPlayersSnapshotCache({
-        clearWarmLookup: true,
-        bumpRevision: true,
-      });
-    } catch {}
-    return { success: true, buyPrice: buyNowPrice, moveError, item };
+    if (guard() && Date.now() < deadline) {
+      const pile = resolveItemPileEnum().CLUB ?? 7;
+      const moved = await observeConceptMarketRequest(() => services.Item.move(item, pile),
+        { timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
+      if (moved.error || moved.success !== true) moveError = String(moved.error || "Club move pending");
+    } else moveError = "Club move pending";
+    try { clearPlayersSnapshotCache({ clearWarmLookup: true, bumpRevision: true }); } catch {}
+    return { success: true, buyPrice: amount, item, receipt, receiptPending, moveError, bidStartedAt };
   };
 
   const refreshCurrentChallengeAfterConceptBuy = async (
@@ -2239,17 +2241,22 @@
       return false;
     }
     conceptBuyerState.cancelToken.cancelled = true;
+    conceptBuyerState.cancelToken.controller?.abort();
     conceptBuyerState.checking = false;
     conceptBuyerState.buying = false;
     conceptBuyerState.stopping = false;
     conceptBuyerState.reconciling = false;
     conceptBuyerState.overlay?.remove?.();
+    conceptBuyerState.previousFocus?.focus?.();
+    conceptBuyerState.previousFocus = null;
     conceptBuyerState.overlay = null;
     conceptBuyerState.challenge = null;
     conceptBuyerState.sourceType = "challenge-squad";
     conceptBuyerState.sourceContext = null;
     conceptBuyerState.rows = [];
     conceptBuyerState.conceptItems = [];
+    conceptBuyerState.context = null;
+    conceptBuyerState.receipts = [];
     return true;
   };
 
@@ -2257,439 +2264,179 @@
     const overlay = conceptBuyerState.overlay;
     if (!overlay) return;
     const rows = conceptBuyerState.rows;
-    const enabled = rows.filter((row) => row.enabled).length;
-    const actionable = rows.filter(
-      (row) => row.enabled && !isConceptBuyerTerminalStatus(row.status),
-    ).length;
-    const bought = rows.filter((row) => row.status === "Bought").length;
-    const owned = rows.filter((row) => row.status === "Owned").length;
-    const failed = rows.filter((row) => row.status === "Failed").length;
-    const totalPrice = rows.reduce(
-      (sum, row) => sum + (readNumeric(row.price) ?? 0),
-      0,
-    );
+    const selected = rows.filter(row => row.enabled && !isConceptBuyerTerminalStatus(row.status));
+    const bought = rows.filter(row => row.status === "Bought" || row.status === "Owned").length;
+    const unknown = new Set([
+      ...rows.filter(row => row.status === "Unconfirmed").map(row => row.receiptId || row.id),
+      ...conceptBuyerState.receipts.filter(receipt => receipt.status === "pending").map(receipt => receipt.id),
+    ]).size;
+    const maximum = selected.reduce((sum, row) => sum + (floorConceptBuyPrice(row.maxBuyPrice) || 0), 0);
+    const missing = selected.filter(row => !floorConceptBuyPrice(row.maxBuyPrice)).length;
+    const busy = conceptBuyerState.buying || conceptBuyerState.checking || conceptBuyerState.reconciling;
     const summary = overlay.querySelector(".ea-data-concept-buyer-summary");
-    if (summary) {
-      summary.textContent = `${enabled}/${rows.length} selected - ${bought} bought - ${owned} owned - ${failed} failed - ${formatCoins(totalPrice)} est.`;
-    }
-    const start = overlay.querySelector('[data-action="start-buying"]');
+    if (summary) summary.textContent = conceptBuyerState.progressText ||
+      `${selected.length} selected · ${bought} acquired${unknown ? ` · ${unknown} unconfirmed` : ""} · up to ${formatCoins(maximum)} coins${missing ? ` + ${missing} need limits` : ""}`;
+    const buy = overlay.querySelector('[data-action="start-buying"]');
+    if (buy) { buy.textContent = selected.length && !missing ? `Buy selected · up to ${formatCoins(maximum)}` : "Buy selected";
+      buy.disabled = busy || !selected.length; }
     const check = overlay.querySelector('[data-action="check-market"]');
-    const closeButtons = overlay.querySelectorAll('[data-action="close"]');
-    if (start) {
-      start.textContent = conceptBuyerState.reconciling
-        ? "Updating Plans..."
-        : conceptBuyerState.buying
-          ? conceptBuyerState.stopping
-            ? "Stopping..."
-            : "Stop Buying"
-          : "Start Buying";
-      start.disabled =
-        conceptBuyerState.checking ||
-        conceptBuyerState.reconciling ||
-        conceptBuyerState.stopping ||
-        (!conceptBuyerState.buying && actionable <= 0);
-    }
-    if (check) {
-      check.textContent = conceptBuyerState.checking
-        ? conceptBuyerState.stopping
-          ? "Stopping..."
-          : "Stop Checking"
-        : "Check Market";
-      check.disabled =
-        conceptBuyerState.buying ||
-        conceptBuyerState.reconciling ||
-        conceptBuyerState.stopping;
-    }
-    for (const close of closeButtons) {
-      close.disabled =
-        conceptBuyerState.buying ||
-        conceptBuyerState.checking ||
-        conceptBuyerState.reconciling;
-    }
+    if (check) { check.textContent = "Check prices"; check.disabled = busy || !selected.length; }
+    const stop = overlay.querySelector('[data-action="stop"]');
+    if (stop) { stop.hidden = !busy; stop.disabled = conceptBuyerState.stopping || conceptBuyerState.reconciling;
+      stop.textContent = conceptBuyerState.stopping ? "Stopping..." : "Stop"; }
+    for (const input of overlay.querySelectorAll('[data-action="close"],[data-concept-allowance], [data-concept-custom]')) input.disabled = busy;
+    const recover = overlay.querySelector('[data-action="recover-purchases"]');
+    if (recover) { recover.hidden = !unknown; recover.disabled = busy; }
   };
 
-  const setConceptBuyerRowMode = (row, mode) => {
-    if (!row) return;
-    row.buyMode = normalizeConceptBuyMode(mode);
-    resetConceptBuyerRowAfterPlanChange(row);
+
+
+
+
+
+  const setConceptGroupMaximum = (group, value, origin = "manual") => {
+    const maximum = floorConceptBuyPrice(value);
+    for (const row of group.rows) {
+      if (isConceptBuyerTerminalStatus(row.status)) continue;
+      row.maxBuyPrice = maximum; row.priceLimitOrigin = origin;
+      row.priceEditRevision = (row.priceEditRevision || 0) + 1;
+      row.message = maximum == null ? "Enter a maximum from 200 to 15,000,000 coins." : "";
+      row.status = "Ready";
+    }
+    renderConceptBuyerRows();
   };
 
-  const createConceptBuyerPriceInput = ({
-    value,
-    ariaLabel,
-    onChange,
-    className = "",
-    min = "200",
-    disabled = false,
-  } = {}) => {
+  const appendConceptBuyerMethodCell = (container, group) => {
+    const row = group.rows.find(row => !isConceptBuyerTerminalStatus(row.status)) || group.rows[0];
     const input = document.createElement("input");
-    input.type = "number";
-    input.min = min;
-    input.step = "50";
-    input.inputMode = "numeric";
-    input.value = getConceptBuyPriceInputValue(value);
-    input.className = className;
-    input.disabled = Boolean(disabled);
-    if (ariaLabel) input.setAttribute("aria-label", ariaLabel);
-    input.addEventListener("change", () => {
-      try {
-        onChange?.(roundMarketPriceStep(input.value), input.value);
-      } catch {}
-    });
-    return input;
-  };
-
-  const appendConceptBuyerModeToggle = (container, row) => {
-    const toggle = document.createElement("div");
-    toggle.className = "ea-data-concept-buyer-mode-toggle";
-    const locked = isConceptBuyerRowLocked(row);
-    for (const mode of CONCEPT_BUY_MODES) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.dataset.mode = mode;
-      button.dataset.active =
-        normalizeConceptBuyMode(row.buyMode) === mode ? "true" : "false";
-      button.textContent =
-        mode === CONCEPT_BUY_MODE_EXACT ? "Exact" : "Incremental";
-      button.disabled = locked;
-      button.addEventListener("click", () => {
-        setConceptBuyerRowMode(row, mode);
-        renderConceptBuyerRows();
+    input.className = "ea-data-concept-maximum"; input.type = "number"; input.min = "200"; input.max = "15000000";
+    input.step = "50"; input.inputMode = "numeric";
+    input.setAttribute("aria-label", `Max per card for ${group.name}`);
+    input.value = row.maxBuyPrice ?? "";
+    input.placeholder = "Set a limit";
+    input.disabled = isConceptBuyerRowLocked(row);
+    input.addEventListener("change", () => setConceptGroupMaximum(group, input.value));
+    container.append(input);
+    const origin = document.createElement("div"); origin.className = "ea-data-concept-buyer-meta";
+    origin.textContent = row.priceLimitOrigin === "reference" ? `Reference +${conceptBuyerState.allowancePercent}%` :
+      ["manual", "approved"].includes(row.priceLimitOrigin) ? "Your maximum" : "Approval needed";
+    container.append(origin);
+    const proposal = row.suggestedMax;
+    if (proposal && (!row.maxBuyPrice || proposal > row.maxBuyPrice || row.priceLimitOrigin === "unset" ||
+        (row.priceLimitOrigin === "reference" && Date.now() >= row.referenceEligibleUntil))) {
+      const approve = document.createElement("button"); approve.type = "button"; approve.className = "ea-data-concept-approve";
+      const selected = group.rows.filter(unit => unit.enabled && !isConceptBuyerTerminalStatus(unit.status));
+      approve.textContent = `Buy up to ${formatCoins(proposal)} each`;
+      approve.disabled = isConceptBuyerRowLocked(row) || !selected.length;
+      approve.addEventListener("click", () => {
+        setConceptGroupMaximum(group, proposal, "approved");
+        void buyConceptBuyerRows({ rows: selected });
       });
-      toggle.append(button);
-    }
-    container.append(toggle);
-  };
-
-  const appendConceptBuyerExactEditor = (container, row) => {
-    const locked = isConceptBuyerRowLocked(row);
-    row.exactPrices = normalizeConceptExactPrices(
-      row.exactPrices ?? row.buyPrices,
-    );
-    row.buyPrices = row.exactPrices.slice();
-    const prices = row.exactPrices;
-    const visibleLimit = row.expandedAttempts
-      ? CONCEPT_BUY_EXACT_LIMIT
-      : CONCEPT_BUY_EXACT_VISIBLE_LIMIT;
-    const visiblePrices = prices.slice(0, visibleLimit);
-    const wrap = document.createElement("div");
-    wrap.className = "ea-data-concept-buyer-exact-editor";
-    wrap.dataset.expanded = row.expandedAttempts ? "true" : "false";
-    visiblePrices.forEach((price, attemptIndex) => {
-      const chip = document.createElement("label");
-      chip.className = "ea-data-concept-buyer-attempt";
-      const attemptLabel = document.createElement("span");
-      attemptLabel.className = "ea-data-concept-buyer-attempt-label";
-      attemptLabel.textContent = String(attemptIndex + 1);
-      const input = createConceptBuyerPriceInput({
-        value: price,
-        ariaLabel: `Exact buy price ${attemptIndex + 1} for ${row.name}`,
-        disabled: locked,
-        onChange: (nextPrice) => {
-          if (nextPrice == null) {
-            row.exactPrices.splice(attemptIndex, 1);
-          } else {
-            row.exactPrices[attemptIndex] = nextPrice;
-          }
-          row.exactPrices = normalizeConceptExactPrices(row.exactPrices);
-          row.buyPrices = row.exactPrices.slice();
-          resetConceptBuyerRowAfterPlanChange(row);
-          renderConceptBuyerRows();
-        },
-      });
-      chip.append(attemptLabel, input);
-      if (prices.length > 1) {
-        const remove = document.createElement("button");
-        remove.type = "button";
-        remove.className = "ea-data-concept-buyer-attempt-remove";
-        remove.textContent = "x";
-        remove.disabled = locked;
-        remove.setAttribute(
-          "aria-label",
-          `Remove exact price ${attemptIndex + 1} for ${row.name}`,
-        );
-        remove.addEventListener("click", (event) => {
-          try {
-            event.preventDefault();
-            event.stopPropagation();
-          } catch {}
-          row.exactPrices.splice(attemptIndex, 1);
-          row.exactPrices = normalizeConceptExactPrices(row.exactPrices);
-          row.buyPrices = row.exactPrices.slice();
-          resetConceptBuyerRowAfterPlanChange(row);
-          renderConceptBuyerRows();
-        });
-        chip.append(remove);
-      }
-      wrap.append(chip);
-    });
-    if (prices.length > visiblePrices.length) {
-      const more = document.createElement("button");
-      more.type = "button";
-      more.className = "ea-data-concept-buyer-more-attempts";
-      more.textContent = `+${prices.length - visiblePrices.length} more`;
-      more.title = prices.slice(visiblePrices.length).map(formatCoins).join(", ");
-      more.disabled = locked;
-      more.addEventListener("click", () => {
-        row.expandedAttempts = true;
-        renderConceptBuyerRows();
-      });
-      wrap.append(more);
-    } else if (row.expandedAttempts && prices.length > CONCEPT_BUY_EXACT_VISIBLE_LIMIT) {
-      const less = document.createElement("button");
-      less.type = "button";
-      less.className = "ea-data-concept-buyer-more-attempts";
-      less.textContent = "Show less";
-      less.disabled = locked;
-      less.addEventListener("click", () => {
-        row.expandedAttempts = false;
-        renderConceptBuyerRows();
-      });
-      wrap.append(less);
-    }
-    const addAttempt = document.createElement("button");
-    addAttempt.type = "button";
-    addAttempt.className = "ea-data-concept-buyer-add-attempt";
-    addAttempt.textContent = "+";
-    addAttempt.disabled = locked || row.exactPrices.length >= CONCEPT_BUY_EXACT_LIMIT;
-    addAttempt.title = "Add the next EA market price as an exact attempt";
-    addAttempt.addEventListener("click", () => {
-      const last =
-        row.exactPrices.length > 0
-          ? row.exactPrices[row.exactPrices.length - 1]
-          : row.price;
-      row.exactPrices = normalizeConceptExactPrices([
-        ...row.exactPrices,
-        getNextMarketPriceStep(last),
-      ]);
-      row.buyPrices = row.exactPrices.slice();
-      resetConceptBuyerRowAfterPlanChange(row);
-      renderConceptBuyerRows();
-    });
-    wrap.append(addAttempt);
-    container.append(wrap);
-  };
-
-  const appendConceptBuyerIncrementalEditor = (container, row) => {
-    const grid = document.createElement("div");
-    grid.className = "ea-data-concept-buyer-incremental-editor";
-    const locked = isConceptBuyerRowLocked(row);
-    const fields = [
-      {
-        label: "Start",
-        value: row.incrementStartPrice,
-        aria: `Incremental start price for ${row.name}`,
-        onChange: (nextPrice) => {
-          row.incrementStartPrice = nextPrice;
-        },
-      },
-      {
-        label: "Max",
-        value: row.incrementMaxPrice,
-        aria: `Incremental max price for ${row.name}`,
-        onChange: (nextPrice) => {
-          row.incrementMaxPrice = nextPrice;
-        },
-      },
-      {
-        label: "Step",
-        value: row.incrementStep,
-        aria: `Incremental step for ${row.name}`,
-        min: "50",
-        onChange: (nextPrice, rawValue) => {
-          row.incrementStep = normalizeConceptIncrementValue(rawValue);
-        },
-      },
-    ];
-    for (const field of fields) {
-      const label = document.createElement("label");
-      label.className = "ea-data-concept-buyer-increment-field";
-      const caption = document.createElement("span");
-      caption.textContent = field.label;
-      const input = createConceptBuyerPriceInput({
-        value: field.value,
-        ariaLabel: field.aria,
-        min: field.min ?? "200",
-        disabled: locked,
-        onChange: (nextPrice, rawValue) => {
-          field.onChange(nextPrice, rawValue);
-          resetConceptBuyerRowAfterPlanChange(row);
-          renderConceptBuyerRows();
-        },
-      });
-      label.append(caption, input);
-      grid.append(label);
-    }
-    const summary = document.createElement("div");
-    summary.className = "ea-data-concept-buyer-plan-summary";
-    summary.textContent = getConceptBuyerAttemptPlanSummary(row);
-    grid.append(summary);
-    container.append(grid);
-  };
-
-  const appendConceptBuyerMethodCell = (container, row) => {
-    container.className = "ea-data-concept-buyer-method";
-    appendConceptBuyerModeToggle(container, row);
-    const mode = normalizeConceptBuyMode(row.buyMode);
-    if (mode === CONCEPT_BUY_MODE_INCREMENTAL) {
-      appendConceptBuyerIncrementalEditor(container, row);
-    } else {
-      appendConceptBuyerExactEditor(container, row);
-      const summary = document.createElement("div");
-      summary.className = "ea-data-concept-buyer-plan-summary";
-      summary.textContent = "Only exact buy-now matches are eligible.";
-      container.append(summary);
+      container.append(approve);
     }
   };
 
   const renderConceptBuyerRows = () => {
     const overlay = conceptBuyerState.overlay;
-    if (!overlay) return;
-    const body = overlay.querySelector(".ea-data-concept-buyer-table tbody");
+    const body = overlay?.querySelector(".ea-data-concept-buyer-table tbody");
     if (!body) return;
-    const scroller = overlay.querySelector(".ea-data-concept-buyer-body");
-    const scrollTop = readNumeric(scroller?.scrollTop) ?? null;
+    const scroll = overlay.querySelector(".ea-data-concept-buyer-body")?.scrollTop || 0;
+    const focusedLabel = body.contains(document.activeElement) ? document.activeElement?.getAttribute("aria-label") : null;
+    const expanded = new Set(Array.from(body.querySelectorAll("tr")).filter(row => row.querySelector("details")?.open).map(row => row.dataset.definitionId));
     body.replaceChildren();
-    for (const row of conceptBuyerState.rows) {
-      const tr = document.createElement("tr");
-      tr.dataset.status = String(row.status || "Ready").toLowerCase();
-      tr.dataset.enabled = row.enabled ? "true" : "false";
-
-      const enabledCell = document.createElement("td");
-      enabledCell.className = "ea-data-concept-buyer-cell--toggle";
-      const toggle = document.createElement("input");
-      toggle.type = "checkbox";
-      toggle.checked = Boolean(row.enabled);
-      toggle.disabled =
-        conceptBuyerState.buying ||
-        conceptBuyerState.checking ||
-        conceptBuyerState.reconciling ||
-        isConceptBuyerTerminalStatus(row.status);
-      toggle.setAttribute("aria-label", `Buy ${row.name}`);
-      toggle.addEventListener("change", () => {
-        row.enabled = toggle.checked;
-        if (!row.enabled && !isConceptBuyerTerminalStatus(row.status)) {
-          row.status = "Skipped";
-          row.message = "";
-        }
-        if (row.enabled && !isConceptBuyerTerminalStatus(row.status)) {
-          row.status = "Ready";
-          row.message = "";
-          row.market = "Not checked";
-          row.marketCheckedMaxBuy = null;
-        }
-        renderConceptBuyerRows();
-      });
-      enabledCell.append(toggle);
-
-      const playerCell = document.createElement("td");
-      const playerName = document.createElement("div");
-      playerName.className = "ea-data-concept-buyer-player";
-      playerName.textContent = row.name;
-      const playerMeta = document.createElement("div");
-      playerMeta.className = "ea-data-concept-buyer-meta";
-      playerMeta.textContent = [
-        row?.source?.challengeName,
-        row.position,
-        row.definitionId != null ? `ID ${row.definitionId}` : null,
-      ]
-        .filter(Boolean)
-        .join(" - ");
-      playerCell.append(playerName, playerMeta);
-
-      const priceCell = document.createElement("td");
-      priceCell.className = "ea-data-concept-buyer-price";
-      priceCell.textContent = row.priceMissing
-        ? "Missing"
-        : formatCoins(row.price);
-      if (row.priceMissing) priceCell.classList.add("is-muted");
-
-      const rangeCell = document.createElement("td");
-      appendConceptBuyerMethodCell(rangeCell, row);
-
-      const marketCell = document.createElement("td");
-      const market = document.createElement("span");
-      const marketText = row.market || "Not checked";
-      const marketState = String(marketText).toLowerCase();
-      market.className = "ea-data-concept-buyer-market";
-      if (marketState.includes("no cards")) market.dataset.state = "none";
-      else if (marketState.includes("card")) market.dataset.state = "available";
-      else if (marketState.includes("fail")) market.dataset.state = "failed";
-      else if (marketState === "checking") market.dataset.state = "checking";
-      else if (marketState.includes("owned")) market.dataset.state = "owned";
-      else if (marketState.includes("bought")) market.dataset.state = "bought";
-      market.textContent = marketText;
-      marketCell.append(market);
-
-      const statusCell = document.createElement("td");
-      const status = document.createElement("span");
-      status.className = "ea-data-concept-buyer-status";
-      status.dataset.state = String(row.status || "Ready").toLowerCase();
-      const statusBase = row.status || "Ready";
-      const checkedMaxBuy = readNumeric(row.marketCheckedMaxBuy);
-      status.textContent =
-        checkedMaxBuy != null &&
-        (statusBase === "Available" || statusBase === "No cards") &&
-        row.market !== "Not checked"
-          ? `${statusBase} @ ${formatCoins(checkedMaxBuy)}`
-          : statusBase;
-      statusCell.append(status);
-      if (row.message) {
-        const msg = document.createElement("div");
-        msg.className = "ea-data-concept-buyer-meta";
-        msg.textContent = row.message;
-        statusCell.append(msg);
+    for (const group of getConceptBuyerGroups()) {
+      const pending = group.rows.filter(row => !isConceptBuyerTerminalStatus(row.status));
+      const representative = pending[0] || group.rows[0];
+      const bought = group.rows.filter(row => row.status === "Bought" || row.status === "Owned").length;
+      const unconfirmed = group.rows.filter(row => row.status === "Unconfirmed").length;
+      const tr = document.createElement("tr"); tr.dataset.definitionId = group.definitionId;
+      tr.dataset.status = representative.status.toLowerCase(); tr.dataset.enabled = String(pending.some(row => row.enabled));
+      const selectCell = document.createElement("td"), checkbox = document.createElement("input");
+      checkbox.type = "checkbox"; checkbox.checked = pending.length > 0 && pending.every(row => row.enabled);
+      checkbox.indeterminate = pending.some(row => row.enabled) && !checkbox.checked;
+      checkbox.disabled = isConceptBuyerRowLocked(representative) || !pending.length;
+      checkbox.setAttribute("aria-label", `Select ${group.name}`);
+      checkbox.addEventListener("change", () => { for (const row of pending) row.enabled = checkbox.checked; renderConceptBuyerRows(); });
+      selectCell.append(checkbox);
+      const player = document.createElement("td"), name = document.createElement("strong");
+      name.textContent = group.name; player.append(name);
+      const quantity = document.createElement("div"); quantity.className = "ea-data-concept-buyer-meta";
+      quantity.textContent = `${group.rows.length} required · ${bought} acquired${unconfirmed ? ` · ${unconfirmed} unconfirmed` : ""}`;
+      player.append(quantity);
+      if (group.rows.length > 1 || group.rows[0].source?.challengeName) {
+        const details = document.createElement("details"), summary = document.createElement("summary"), list = document.createElement("ul");
+        summary.textContent = "Challenge occurrences"; details.append(summary, list);
+        details.open = expanded.has(String(group.definitionId));
+        for (const row of group.rows) { const item = document.createElement("li");
+          item.textContent = `${row.source?.challengeName || "Current squad"} · ${row.status}`; list.append(item); }
+        player.append(details);
       }
-
-      tr.append(
-        enabledCell,
-        playerCell,
-        priceCell,
-        rangeCell,
-        marketCell,
-        statusCell,
-      );
-      body.append(tr);
+      const reference = document.createElement("td"); reference.className = "ea-data-concept-buyer-price";
+      reference.textContent = representative.referencePrice == null ? "Unavailable" : formatCoins(representative.referencePrice);
+      const live = document.createElement("td"), observation = representative.discovery;
+      if (observation?.lowestSeen) {
+        const price = document.createElement("strong"); price.textContent = formatCoins(observation.lowestSeen); live.append(price);
+        const meta = document.createElement("div"); meta.className = "ea-data-concept-buyer-meta";
+        const age = Math.max(0, Math.floor((Date.now() - observation.observedAt) / 60000));
+        meta.textContent = `${observation.seen}/${observation.requested} seen · ${age ? `${age}m ago` : "just now"}`;
+        live.append(meta);
+        const basket = document.createElement("div"); basket.className = "ea-data-concept-buyer-meta";
+        basket.textContent = `Observed basket ${formatCoins(observation.basketEstimate)}`; live.append(basket);
+      } else live.textContent = observation?.status === "none" ? "None observed" : "Not checked";
+      const max = document.createElement("td"); appendConceptBuyerMethodCell(max, group);
+      const status = document.createElement("td"), label = document.createElement("span");
+      label.className = "ea-data-concept-buyer-status"; label.dataset.state = representative.status.toLowerCase();
+      label.textContent = unconfirmed ? "Purchase outcome unknown" : representative.status; status.append(label);
+      const messageRow = group.rows.find(row => row.message && !["Bought", "Owned"].includes(row.status));
+      if (messageRow) { const message = document.createElement("div"); message.className = "ea-data-concept-buyer-meta";
+        message.textContent = messageRow.message; status.append(message); }
+      if (representative.acquisition) {
+        const progress = document.createElement("div"); progress.className = "ea-data-concept-buyer-meta";
+        progress.textContent = `${representative.acquisition.searches} searches · ${representative.acquisition.lostBids} lost bids`;
+        status.append(progress);
+      }
+      const check = document.createElement("button"); check.type = "button"; check.className = "ea-data-concept-check";
+      check.textContent = "Check price"; check.disabled = isConceptBuyerRowLocked(representative) || !pending.length;
+      check.addEventListener("click", () => void checkConceptBuyerAvailability({ rows: pending })); status.append(check);
+      tr.append(selectCell, player, reference, live, max, status); body.append(tr);
     }
-    updateConceptBuyerSummary();
-    restoreConceptBuyerScroll(scrollTop);
+    updateConceptBuyerSummary(); restoreConceptBuyerScroll(scroll);
+    if (focusedLabel) Array.from(body.querySelectorAll("[aria-label]")).find(input => input.getAttribute("aria-label") === focusedLabel)?.focus();
+  };
+
+  const applyConceptAllowance = () => {
+    for (const row of conceptBuyerState.rows) {
+      if (isConceptBuyerTerminalStatus(row.status) || ["manual", "approved"].includes(row.priceLimitOrigin)) continue;
+      const maximum = Date.now() < row.referenceEligibleUntil ?
+        floorConceptBuyPrice(Math.min(15000000, row.referencePrice * (1 + conceptBuyerState.allowancePercent / 100))) : null;
+      row.maxBuyPrice = maximum; row.priceLimitOrigin = maximum ? "reference" : "unset";
+      row.priceEditRevision = (row.priceEditRevision || 0) + 1;
+    }
   };
 
   const hydrateConceptBuyerPrices = async () => {
-    const rows = conceptBuyerState.rows;
-    const ids = rows.map((row) => row.definitionId).filter((id) => id != null);
-    if (!ids.length) return;
+    const rows = conceptBuyerState.rows, context = getPriceActionContext();
+    const revisions = new Map(rows.map(row => [row, row.priceEditRevision || 0]));
+    await requestPlayerPricesForIds(rows.map(row => row.definitionId));
+    if (rows !== conceptBuyerState.rows || !isPriceActionContextCurrent(context)) return;
     for (const row of rows) {
       if (isConceptBuyerTerminalStatus(row.status)) continue;
-      row.status = "Ready";
-      row.message = "Fetching price";
-    }
-    renderConceptBuyerRows();
-    try {
-      await requestPlayerPricesForIds(ids);
-    } catch {}
-    for (const row of rows) {
-      if (isConceptBuyerTerminalStatus(row.status)) continue;
-      const meta = readCachedPlayerPrice(row.definitionId);
-      const price = readNumeric(meta?.price);
-      row.price = price;
-      row.priceMissing = price == null || Boolean(meta?.missing);
-      const defaultPrices = normalizeConceptExactPrices(
-        calculateConceptBuyPrices(price),
-      );
-      row.exactPrices = defaultPrices;
-      row.buyPrices = defaultPrices.slice();
-      row.incrementStartPrice = defaultPrices[0] ?? roundMarketPriceStep(price);
-      row.incrementMaxPrice =
-        defaultPrices[defaultPrices.length - 1] ?? roundMarketPriceStep(price);
-      row.incrementStep = normalizeConceptIncrementValue(
-        getMarketPriceStepSize(price),
-      );
-      row.message = row.priceMissing ? "Edit range manually" : "";
-      row.status = "Ready";
+      const quote = readCachedPlayerPrice(row.definitionId);
+      // A live check never changes the displayed reference or its percentage base.
+      if (row.referencePrice == null && quote?.availability === "available" && quote.price > 0) {
+        row.referencePrice = quote.price; row.referenceEligibleUntil = quote.eligibleUntil;
+        row.referenceGeneration = quote.snapshotGeneration;
+      }
+      if (conceptBuyerState.buying || conceptBuyerState.checking || conceptBuyerState.reconciling ||
+          revisions.get(row) !== (row.priceEditRevision || 0) || ["manual", "approved"].includes(row.priceLimitOrigin)) continue;
+      if (Date.now() < row.referenceEligibleUntil) {
+        row.maxBuyPrice = floorConceptBuyPrice(Math.min(15000000, row.referencePrice * (1 + conceptBuyerState.allowancePercent / 100)));
+        row.priceLimitOrigin = "reference";
+      }
     }
     renderConceptBuyerRows();
   };
+
 
   const getOwnedPlayerDefinitionId = (player) =>
     readNumeric(player?.definitionId) ??
@@ -2785,17 +2532,81 @@
         solutionIds,
         playerById,
       });
+      const hadConcepts =
+        entry.requiresConcepts === true || (readNumeric(entry.conceptCount) ?? 0) > 0;
+      // Zero remaining concepts is not proof of validity: the bought cards
+      // replace solver concepts and must be revalidated before readiness.
+      const submitReady =
+        conceptCount === 0 && !hadConcepts && entry.needsRevalidation !== true
+          ? entry.submitReady !== false
+          : false;
       entry.conceptCount = conceptCount;
       entry.requiresConcepts = conceptCount > 0;
-      entry.submitReady = conceptCount === 0;
+      entry.submitReady = submitReady;
+      if (conceptCount === 0 && hadConcepts) entry.needsRevalidation = true;
       entry.conceptPlayersUsed = conceptPlayersUsed;
       if (entry.stats && typeof entry.stats === "object") {
         entry.stats.conceptCount = conceptCount;
         entry.stats.requiresConcepts = conceptCount > 0;
-        entry.stats.submitReady = conceptCount === 0;
+        entry.stats.submitReady = submitReady;
         entry.stats.conceptPlayersUsed = conceptPlayersUsed;
       }
     }
+  };
+
+  const getEntryValidationContext = (entry) =>
+    entry?.validationContext ??
+    entry?.stats?.validationContext ??
+    entry?.result?.stats?.validationContext ??
+    null;
+
+  // Revalidate reconciled plans against the real owned items in the
+  // background solver. Entries without a recorded context stay blocked.
+  const revalidateReconciledEntries = async (entries = [], playerById = null) => {
+    let validated = 0;
+    let rejected = 0;
+    let unverifiable = 0;
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      if (!entry || entry.needsRevalidation !== true) continue;
+      if ((readNumeric(entry.conceptCount) ?? 0) > 0) continue;
+      const context = getEntryValidationContext(entry);
+      const ids = Array.isArray(entry.solutionIds) ? entry.solutionIds : [];
+      const players = ids
+        .filter((id) => id != null)
+        .map((id) => getPlayerFromLookup(playerById, id));
+      if (!context || players.some((player) => !player)) {
+        unverifiable += 1;
+        entry.submitReady = false;
+        entry.validationMessage =
+          "Bought cards could not be revalidated. Solve again before submitting.";
+        continue;
+      }
+      let verdict = null;
+      try {
+        verdict = await callSolverBridge("VALIDATE", {
+          ...context,
+          players,
+        });
+      } catch (error) {
+        log("debug", "[EA Data] Reconciled plan validation failed", error);
+      }
+      const ok = verdict?.valid === true && verdict?.submitReady === true;
+      entry.needsRevalidation = !verdict;
+      entry.submitReady = ok;
+      entry.validationMessage = ok
+        ? null
+        : verdict
+          ? "The bought cards do not satisfy every requirement. Solve again."
+          : "Bought cards could not be revalidated. Solve again before submitting.";
+      if (entry.stats && typeof entry.stats === "object") {
+        entry.stats.submitReady = ok;
+        entry.stats.failingRequirements = verdict?.failingRequirements ?? null;
+      }
+      if (ok) validated += 1;
+      else if (verdict) rejected += 1;
+      else unverifiable += 1;
+    }
+    return { validated, rejected, unverifiable };
   };
 
   const reconcileConceptBuyerSolverPlanRows = async ({
@@ -2889,7 +2700,22 @@
       }
     }
     recomputeConceptStateForEntries(touchedEntries, playerById);
+    const revalidation = await revalidateReconciledEntries(
+      touchedEntries,
+      playerById,
+    );
     recentApplyLookupCache = null;
+    if (revalidation.rejected > 0 || revalidation.unverifiable > 0) {
+      showToast({
+        type: "warning",
+        title: "Plan Needs Re-solving",
+        message:
+          revalidation.rejected > 0
+            ? `${revalidation.rejected} plan(s) no longer meet the requirements with the bought cards. Solve again before submitting.`
+            : `${revalidation.unverifiable} plan(s) could not be revalidated with the bought cards. Solve again before submitting.`,
+        timeoutMs: 7000,
+      });
+    }
     if (notify) {
       try {
         context.onReconciled?.({
@@ -2911,378 +2737,262 @@
     return { resolved, unresolved, alreadyResolved, playerById };
   };
 
-  const reconcileConceptBuyerSolverPlans = async () => {
-    const rows = conceptBuyerState.rows.filter(
-      (row) => row.status === "Bought",
-    );
-    if (!rows.length) {
-      const context = conceptBuyerState.sourceContext;
-      try {
-        context?.onReconciled?.({ resolved: 0, unresolved: 0 });
-      } catch {}
-      return { resolved: 0, unresolved: 0 };
+
+  const loadConceptPurchaseRecovery = async (context = conceptBuyerState.context || getPriceActionContext()) => {
+    const rows = conceptBuyerState.rows;
+    const receipts = await callPurchaseReceiptBridge({ action: "list", contextKey: context.key });
+    if (rows !== conceptBuyerState.rows || !isPriceActionContextCurrent(context)) return;
+    conceptBuyerState.receipts = receipts;
+    for (const receipt of receipts) {
+      if (receipt.status === "rejected") {
+        const row = rows.find(row => row.receiptId === receipt.id && row.status === "Unconfirmed");
+        if (row) { row.status = "Ready"; row.receiptId = null; row.message = "Previous bid was rejected. You can retry."; }
+        continue;
+      }
+      if (!["pending", "confirmed"].includes(receipt.status)) continue;
+      let row = rows.find(row => row.receiptId === receipt.id ||
+        (row.id === receipt.occurrenceId && row.ownerId === receipt.ownerId && row.definitionId === receipt.definitionId));
+      if (!row && receipt.status === "pending") row = rows.find(row => row.definitionId === receipt.definitionId &&
+        !isConceptBuyerTerminalStatus(row.status));
+      if (!row) continue;
+      row.receiptId = receipt.id;
+      if (receipt.status === "pending") {
+        row.status = "Unconfirmed"; row.message = "Purchase outcome unknown. A replacement is blocked.";
+      } else if (receipt.status === "confirmed") {
+        row.status = "Bought"; row.enabled = false; row.boughtPrice = receipt.amount;
+        row.message = "Purchase confirmed. Check club or transfer list.";
+      }
     }
-    return reconcileConceptBuyerSolverPlanRows({
-      rows,
-      markResolvedRows: false,
-      notify: true,
-    });
   };
 
-  const checkConceptBuyerAvailability = async () => {
-    if (
-      conceptBuyerState.checking ||
-      conceptBuyerState.buying ||
-      conceptBuyerState.reconciling
-    ) {
-      return;
+  const checkConceptBuyerAvailability = async ({ rows: requested = null } = {}) => {
+    if (conceptBuyerState.checking || conceptBuyerState.buying || conceptBuyerState.reconciling) return;
+    if (!getPricePlatform() || services?.User?.getUser?.()?.getSelectedPersona?.()?.id == null) return;
+    if (conceptBuyerState.context && !isPriceActionContextCurrent(conceptBuyerState.context)) {
+      showToast({ type: "info", title: "Account changed", message: "Reopen the concept buyer for the current account." }); return;
     }
-    conceptBuyerState.checking = true;
-    conceptBuyerState.stopping = false;
-    conceptBuyerState.cancelToken = { cancelled: false };
-    updateConceptBuyerSummary();
-    let cancelled = false;
+    const rows = conceptBuyerState.rows;
+    const token = { rows, context: getPriceActionContext(), controller: new AbortController(), cancelled: false };
+    conceptBuyerState.cancelToken = token; conceptBuyerState.checking = true; conceptBuyerState.stopping = false;
+    const selected = (requested || rows.filter(row => row.enabled)).filter(row => !isConceptBuyerTerminalStatus(row.status));
     try {
-      for (const row of conceptBuyerState.rows) {
-        if (conceptBuyerState.cancelToken.cancelled) {
-          cancelled = true;
-          if (row.status === "Ready" || row.status === "Available") {
-            setConceptBuyerRowStatus(row, "Stopped", "Stopped by user");
-          }
-          renderConceptBuyerRows();
-          break;
-        }
-        if (!row.enabled || isConceptBuyerTerminalStatus(row.status)) {
-          if (!isConceptBuyerTerminalStatus(row.status)) {
-            setConceptBuyerRowStatus(row, "Skipped");
-            row.market = "Not checked";
-            row.marketCheckedMaxBuy = null;
-          }
-          renderConceptBuyerRows();
-          continue;
-        }
-        const plan = buildConceptBuyerAttemptPlan(row);
-        row.lastAttemptPlan = plan;
-        logConceptBuyerEvent("check_plan", {
-          rowId: row.id,
-          definitionId: row.definitionId,
-          mode: plan.mode,
-          attemptCount: plan.attempts.length,
-          attempts: plan.attempts.map((attempt) => ({
-            kind: attempt.kind,
-            searchMaxBuy: attempt.searchMaxBuy,
-            exactPrice: attempt.exactPrice,
-          })),
-        });
-        if (!plan.attempts.length) {
-          setConceptBuyerRowStatus(row, "Failed", "Invalid buy plan");
-          row.market = "Check failed";
-          row.marketCheckedMaxBuy = null;
-          renderConceptBuyerRows();
-          continue;
-        }
-        let found = false;
-        let lastError = "";
-        for (let index = 0; index < plan.attempts.length; index += 1) {
-          if (conceptBuyerState.cancelToken.cancelled) {
-            cancelled = true;
-            break;
-          }
-          const attempt = plan.attempts[index];
-          const maxBuy = attempt.searchMaxBuy;
-          setConceptBuyerRowStatus(
-            row,
-            "Checking",
-            `${attempt.kind === CONCEPT_BUY_MODE_EXACT ? "Exact" : "Cap"} ${index + 1}/${plan.attempts.length} @ ${formatCoins(maxBuy)}`,
-          );
-          row.market = "Checking";
-          row.marketCheckedMaxBuy = maxBuy;
-          renderConceptBuyerRows();
-          const result = await searchConceptTransferMarket(row, maxBuy, {
-            exactPrice: attempt.exactPrice,
-          });
-          logConceptBuyerEvent("check_attempt", {
-            rowId: row.id,
-            definitionId: row.definitionId,
-            mode: plan.mode,
-            attemptIndex: index,
-            searchMaxBuy: maxBuy,
-            exactPrice: attempt.exactPrice,
-            matchedItems: result.items?.length ?? 0,
-            error: result.error ?? null,
-          });
-          if (result.error) {
-            lastError = String(result.error);
-            row.market = "Check failed";
-            setConceptBuyerRowStatus(row, "Failed", lastError);
-            break;
-          }
-          if (result.items.length) {
-            row.market = `${result.items.length} cards`;
-            setConceptBuyerRowStatus(row, "Available");
-            found = true;
-            break;
-          }
-          row.market = "No cards";
-          setConceptBuyerRowStatus(row, "No cards");
-          renderConceptBuyerRows();
-          if (index < plan.attempts.length - 1) {
-            await delayMs(
-              randomInt(
-                CONCEPT_BUY_MARKET_DELAY_MIN_MS,
-                CONCEPT_BUY_MARKET_DELAY_MAX_MS,
-              ),
-            );
-          }
-        }
-        if (conceptBuyerState.cancelToken.cancelled || cancelled) {
-          cancelled = true;
-          if (row.status === "Checking") {
-            row.market = "Not checked";
-            row.marketCheckedMaxBuy = null;
-            setConceptBuyerRowStatus(row, "Stopped", "Stopped by user");
-            renderConceptBuyerRows();
-          }
-          break;
-        }
-        if (!found && row.market === "No cards") {
-          setConceptBuyerRowStatus(row, "No cards");
-        } else if (!found && lastError) {
-          setConceptBuyerRowStatus(row, "Failed", lastError);
-        }
+      for (const group of getConceptBuyerGroups(selected)) {
+        if (!isConceptBuyerTokenCurrent(token)) break;
+        conceptBuyerState.progressText = `Checking ${group.name}...`;
+        for (const row of group.rows) row.status = "Checking";
         renderConceptBuyerRows();
-        await delayMs(
-          randomInt(
-            CONCEPT_BUY_MARKET_DELAY_MIN_MS,
-            CONCEPT_BUY_MARKET_DELAY_MAX_MS,
-          ),
-        );
-      }
-      if (cancelled) {
-        showToast({
-          type: "info",
-          title: "Market Check Stopped",
-          message: "Stopped before the remaining selected players were checked.",
-          timeoutMs: 3000,
-        });
+        const observation = await discoverConceptGroupPrice(group, token);
+        if (!isConceptBuyerTokenCurrent(token)) break;
+        applyConceptDiscovery(group, observation);
+        renderConceptBuyerRows();
+        if (observation.fatal) break;
       }
     } finally {
-      conceptBuyerState.checking = false;
-      conceptBuyerState.stopping = false;
-      renderConceptBuyerRows();
+      if (conceptBuyerState.cancelToken === token) {
+        for (const row of selected) if (row.status === "Checking") row.status = "Stopped";
+        conceptBuyerState.checking = false; conceptBuyerState.stopping = false; conceptBuyerState.progressText = "";
+        renderConceptBuyerRows();
+      }
     }
   };
 
-  const buyConceptBuyerRows = async () => {
+  const buyConceptBuyerRows = async ({ rows: requested = null } = {}) => {
     if (conceptBuyerState.checking || conceptBuyerState.reconciling) return;
-    if (conceptBuyerState.buying) {
-      conceptBuyerState.cancelToken.cancelled = true;
-      conceptBuyerState.stopping = true;
-      updateConceptBuyerSummary();
-      return;
+    if (conceptBuyerState.buying) { stopConceptBuyerOperation(); return; }
+    if (!getPricePlatform() || services?.User?.getUser?.()?.getSelectedPersona?.()?.id == null) return;
+    if (conceptBuyerState.context && !isPriceActionContextCurrent(conceptBuyerState.context)) {
+      showToast({ type: "info", title: "Account changed", message: "Reopen the concept buyer for the current account." }); return;
     }
-    conceptBuyerState.buying = true;
-    conceptBuyerState.stopping = false;
-    conceptBuyerState.cancelToken = { cancelled: false };
-    updateConceptBuyerSummary();
-    let cancelled = false;
+    const rows = conceptBuyerState.rows, context = getPriceActionContext();
+    const token = { rows, context, controller: new AbortController(), cancelled: false, runId: crypto.randomUUID() };
+    const selected = (requested || rows.filter(row => row.enabled)).filter(row => !isConceptBuyerTerminalStatus(row.status));
+    const entries = selected.map(row => ({
+      row, cap: floorConceptBuyPrice(row.maxBuyPrice), revision: row.priceEditRevision || 0, attempts: 0, elapsedMs: 0, emptySearches: 0, losses: new Map(),
+      eligible: row.priceLimitOrigin === "manual" || row.priceLimitOrigin === "approved" ||
+        (row.priceLimitOrigin === "reference" && Date.now() < row.referenceEligibleUntil),
+    }));
+    token.authorization = { maximum: entries.reduce((sum, entry) => sum + (entry.eligible ? entry.cap || 0 : 0), 0),
+      spent: 0, reserved: 0, count: entries.length };
+    conceptBuyerState.cancelToken = token; conceptBuyerState.buying = true; conceptBuyerState.stopping = false;
+    const purchased = [], attempted = new Set(), exceptions = new Set(), retry = [];
+    const sameSession = () => conceptBuyerState.cancelToken === token && conceptBuyerState.rows === rows &&
+      isPriceActionContextCurrent(context);
+    const guardFor = entry => isConceptBuyerTokenCurrent(token) && entry.revision === (entry.row.priceEditRevision || 0) &&
+      entry.cap === floorConceptBuyPrice(entry.row.maxBuyPrice);
+    const rememberReceipt = (row, receipt) => {
+      if (!receipt) return;
+      row.receiptId = receipt.id;
+      if (sameSession()) {
+        conceptBuyerState.receipts = conceptBuyerState.receipts.filter(saved => saved.id !== receipt.id);
+        conceptBuyerState.receipts.push(receipt);
+      }
+    };
+    const markUnknown = (row, receipt, amount, message) => {
+      rememberReceipt(row, { ...receipt, status: "pending" });
+      token.authorization.reserved += amount;
+      row.status = "Unconfirmed"; row.message = message; token.cancelled = true;
+    };
+    const acquire = async entry => {
+      const row = entry.row;
+      if (!guardFor(entry) || isConceptBuyerTerminalStatus(row.status)) return false;
+      if (conceptBuyerState.receipts.some(receipt => receipt.status === "pending" && receipt.definitionId === row.definitionId)) {
+        row.status = "Blocked"; row.message = "A previous purchase of this card is unconfirmed."; return false;
+      }
+      const startedAt = Date.now(), deadline = startedAt + Math.max(0, CONCEPT_ACQUISITION_BUDGET_MS - entry.elapsedMs);
+      let permit = null;
+      const progress = row.acquisition ||= { searches: 0, bids: 0, lostBids: 0, responses: [] };
+      const release = async () => {
+        try { const receipt = await releaseConceptPurchasePermit(permit, context); rememberReceipt(row, receipt); return true; }
+        catch { markUnknown(row, permit, entry.cap, "Purchase permission release is unconfirmed. Replacement buying is blocked."); return false; }
+      };
+      try {
+        row.status = "Buying";
+        conceptBuyerState.progressText = `Buying ${purchased.length + 1} of ${entries.length}...`;
+        renderConceptBuyerRows();
+        permit = await callPurchaseReceiptBridge({ action: "prepare", contextKey: context.key,
+          receipt: { id: crypto.randomUUID(), runId: token.runId, occurrenceId: row.id, ownerId: row.ownerId,
+            definitionId: row.definitionId, amount: entry.cap, permit: true, tradeId: null } });
+        rememberReceipt(row, permit);
+        if (permit.replayed) { markUnknown(row, permit, entry.cap, "This purchase permission already exists. Check its outcome."); return false; }
+        if (!guardFor(entry) || Date.now() >= deadline) {
+          if (await release()) { row.status = guardFor(entry) ? "Time limit reached" : "Stopped"; row.message = "No bid was dispatched."; }
+          return false;
+        }
+        entry.attempts++;
+        const search = await searchConceptTransferMarket(row, entry.cap, { token, deadline, excluded: attempted });
+        if (search.diagnostics) { progress.searches++; progress.responses.push(search.diagnostics); }
+        if (!guardFor(entry) || search.error) {
+          if (!(await release())) return false;
+          if (!guardFor(entry)) { row.status = "Stopped"; row.message = "Stopped before the next bid."; return false; }
+          row.status = search.error === "time_limit" ? "Time limit reached" : "Check failed";
+          row.message = String(search.error);
+          if (search.fatal || isConceptMarketFatalError(search.error)) token.cancelled = true;
+          return false;
+        }
+        const target = getConceptAcquisitionCandidate(search.items, entry.losses);
+        if (!target) {
+          if (!(await release())) return false;
+          row.status = "None within limit"; row.message = "No untried active listing found within your approved maximum.";
+          entry.emptySearches++; return entry.emptySearches < 2;
+        }
+        entry.emptySearches = 0;
+        const amount = getAuctionBuyNowPrice(target);
+        if (token.authorization.spent + token.authorization.reserved + amount > token.authorization.maximum) {
+          if (await release()) { row.status = "Limit reached"; row.message = "The approved total cannot be exceeded."; }
+          return false;
+        }
+        attempted.add(getConceptAuctionId(target));
+        progress.bids++;
+        const result = await buyTransferMarketItem(target, { guard: () => guardFor(entry), context, permit, deadline });
+        if (result.bidStartedAt && search.diagnostics) {
+          search.diagnostics.selectedTradeId = getConceptAuctionId(target); search.diagnostics.selectedPrice = amount;
+          search.diagnostics.responseToBidMs = Math.max(0, result.bidStartedAt - search.diagnostics.receivedAt);
+        }
+        rememberReceipt(row, result.receipt);
+        if (result.success) {
+          token.authorization.spent += result.buyPrice;
+          row.status = "Bought"; row.enabled = false; row.boughtPrice = result.buyPrice;
+          row.message = result.moveError ? `Bought for ${formatCoins(result.buyPrice)}; club move pending` : `Bought for ${formatCoins(result.buyPrice)}`;
+          purchased.push(row);
+          if (sameSession()) {
+            try { rememberRecentConceptPurchaseDefinition(row.definitionId,
+              toPlainPlayer(result.item || target, { source: result.moveError ? "transfer" : "club" })); } catch {}
+          }
+          if (result.receiptPending) {
+            rememberReceipt(row, { ...result.receipt, status: "pending" });
+            row.message += "; recovery sync pending"; token.cancelled = true;
+          }
+          return false;
+        }
+        if (result.uncertain) {
+          markUnknown(row, result.receipt, result.amount, result.error); return false;
+        }
+        if (result.retryable) {
+          if (String(result.error) === "461") {
+            entry.losses.set(amount, (entry.losses.get(amount) || 0) + 1); progress.lostBids++;
+          }
+          row.status = "Retrying"; row.message = `Auction unavailable. Trying another listing up to ${formatCoins(entry.cap)}.`;
+          return true;
+        }
+        row.status = "Failed"; row.message = String(result.error || "Purchase rejected");
+        if (result.fatal) token.cancelled = true;
+        return false;
+      } catch (error) {
+        if (permit?.consumed) {
+          markUnknown(row, permit, entry.cap, "Purchase outcome needs recovery. Replacement buying is blocked."); return false;
+        }
+        if (permit && !permit.consumed && !(await release())) return false;
+        row.status = "Check failed"; row.message = error?.message || String(error); token.cancelled = true;
+        return false;
+      } finally {
+        entry.elapsedMs += Math.max(0, Date.now() - startedAt);
+        progress.elapsedMs = entry.elapsedMs;
+        if (sameSession()) renderConceptBuyerRows();
+      }
+    };
     try {
-      for (const row of conceptBuyerState.rows) {
-        if (conceptBuyerState.cancelToken.cancelled) {
-          cancelled = true;
-          if (row.status === "Ready" || row.status === "Available" || row.status === "Buying") {
-            setConceptBuyerRowStatus(row, "Stopped");
-          }
-          renderConceptBuyerRows();
-          break;
+      await loadConceptPurchaseRecovery(context);
+      for (const entry of entries) entry.row.acquisition = null;
+      // Give every eligible unit its first acquisition attempt before retrying
+      // misses or spending the discovery budget on exceptions.
+      for (const entry of entries) {
+        if (!isConceptBuyerTokenCurrent(token)) break;
+        if (isConceptBuyerTerminalStatus(entry.row.status)) continue;
+        if (!entry.eligible || !entry.cap) {
+          entry.row.status = "Needs price check"; exceptions.add(entry); continue;
         }
-        if (!row.enabled || isConceptBuyerTerminalStatus(row.status)) {
-          if (!isConceptBuyerTerminalStatus(row.status)) {
-            setConceptBuyerRowStatus(row, "Skipped");
-          }
-          renderConceptBuyerRows();
-          continue;
-        }
-        const plan = buildConceptBuyerAttemptPlan(row);
-        row.lastAttemptPlan = plan;
-        logConceptBuyerEvent("buy_plan", {
-          rowId: row.id,
-          definitionId: row.definitionId,
-          mode: plan.mode,
-          attemptCount: plan.attempts.length,
-          attempts: plan.attempts.map((attempt) => ({
-            kind: attempt.kind,
-            searchMaxBuy: attempt.searchMaxBuy,
-            exactPrice: attempt.exactPrice,
-          })),
-        });
-        if (!plan.attempts.length) {
-          setConceptBuyerRowStatus(row, "Failed", "Invalid buy plan");
-          renderConceptBuyerRows();
-          continue;
-        }
-        let bought = false;
-        let lastError = "";
-        for (let index = 0; index < plan.attempts.length; index += 1) {
-          if (conceptBuyerState.cancelToken.cancelled) {
-            cancelled = true;
-            break;
-          }
-          const attempt = plan.attempts[index];
-          const maxBuy = attempt.searchMaxBuy;
-          setConceptBuyerRowStatus(
-            row,
-            "Buying",
-            `${attempt.kind === CONCEPT_BUY_MODE_EXACT ? "Exact" : "Cap"} ${index + 1}/${plan.attempts.length} at ${formatCoins(maxBuy)}`,
-          );
-          renderConceptBuyerRows();
-          const search = await searchConceptTransferMarket(row, maxBuy, {
-            exactPrice: attempt.exactPrice,
-          });
-          // Stop may be clicked while EA's search is outstanding. Check again
-          // before issuing a bid, which cannot be cancelled once it is sent.
-          if (conceptBuyerState.cancelToken.cancelled) {
-            cancelled = true;
-            break;
-          }
-          logConceptBuyerEvent("buy_attempt_search", {
-            rowId: row.id,
-            definitionId: row.definitionId,
-            mode: plan.mode,
-            attemptIndex: index,
-            searchMaxBuy: maxBuy,
-            exactPrice: attempt.exactPrice,
-            matchedItems: search.items?.length ?? 0,
-            error: search.error ?? null,
-          });
-          if (search.error) {
-            lastError = String(search.error);
-          } else if (!search.items.length) {
-            lastError = "No cards found";
-          } else {
-            const target = search.items[0];
-            const buyResult = await buyTransferMarketItem(target);
-            logConceptBuyerEvent("buy_attempt_result", {
-              rowId: row.id,
-              definitionId: row.definitionId,
-              mode: plan.mode,
-              attemptIndex: index,
-              searchMaxBuy: maxBuy,
-              exactPrice: attempt.exactPrice,
-              buyNowPrice: getAuctionBuyNowPrice(target),
-              success: Boolean(buyResult.success),
-              error: buyResult.error ?? null,
-              moveError: buyResult.moveError ?? null,
-            });
-            if (buyResult.success) {
-              let recentOwnedPlayer = null;
-              try {
-                recentOwnedPlayer = toPlainPlayer(
-                  buyResult.item ?? target,
-                  {
-                    source: buyResult.moveError ? "transfer" : "club",
-                  },
-                );
-              } catch {}
-              try {
-                rememberRecentConceptPurchaseDefinition(
-                  row.definitionId,
-                  recentOwnedPlayer,
-                );
-                clearPlayersSnapshotCache({
-                  clearWarmLookup: true,
-                  bumpRevision: true,
-                });
-              } catch {}
-              row.boughtPrice = buyResult.buyPrice;
-              row.enabled = false;
-              row.market = "Bought";
-              setConceptBuyerRowStatus(
-                row,
-                "Bought",
-                buyResult.moveError
-                  ? `Bought for ${formatCoins(buyResult.buyPrice)}; club move pending`
-                  : `Bought for ${formatCoins(buyResult.buyPrice)}`,
-              );
-              bought = true;
-              renderConceptBuyerRows();
-              break;
-            }
-            lastError = buyResult.error || "Buy failed";
-          }
-          renderConceptBuyerRows();
-          if (index < plan.attempts.length - 1) {
-            await delayMs(
-              randomInt(
-                CONCEPT_BUY_MARKET_DELAY_MIN_MS,
-                CONCEPT_BUY_MARKET_DELAY_MAX_MS,
-              ),
-            );
-          }
-        }
-        if (conceptBuyerState.cancelToken.cancelled || cancelled) {
-          cancelled = true;
-          if (!bought && row.status === "Buying") {
-            setConceptBuyerRowStatus(row, "Stopped", "Stopped by user");
-            renderConceptBuyerRows();
-          }
-          break;
-        }
-        if (!bought && row.status !== "Stopped") {
-          setConceptBuyerRowStatus(row, "Failed", lastError || "Buy failed");
-          renderConceptBuyerRows();
-        }
-        await delayMs(
-          randomInt(
-            CONCEPT_BUY_MARKET_DELAY_MIN_MS,
-            CONCEPT_BUY_MARKET_DELAY_MAX_MS,
-          ),
-        );
+        if (await acquire(entry)) retry.push(entry);
       }
-      const boughtBeforeReconcile = conceptBuyerState.rows.filter(
-        (row) => row.status === "Bought",
-      ).length;
-      if (cancelled && boughtBeforeReconcile <= 0) {
-        showToast({
-          type: "info",
-          title: "Concept Buying Stopped",
-          message: "Stopped before the remaining selected players were processed.",
-          timeoutMs: 3500,
-        });
-        return;
+      for (const entry of retry) {
+        while (isConceptBuyerTokenCurrent(token) && entry.attempts < CONCEPT_ACQUISITION_ATTEMPTS &&
+            entry.elapsedMs < CONCEPT_ACQUISITION_BUDGET_MS) {
+          if (!(await acquire(entry))) break;
+        }
+        if (isConceptBuyerTokenCurrent(token) && entry.row.status === "Retrying") {
+          entry.row.status = entry.elapsedMs >= CONCEPT_ACQUISITION_BUDGET_MS ? "Time limit reached" : "Search limit reached";
+          entry.row.message = `${entry.attempts} searches, ${entry.row.acquisition?.lostBids || 0} lost bids. Maximum remains ${formatCoins(entry.cap)}. Try again to continue.`;
+        }
+        if (entry.row.status === "None within limit") exceptions.add(entry);
       }
-      let reconcileResult = null;
-      conceptBuyerState.reconciling = true;
-      updateConceptBuyerSummary();
-      if (conceptBuyerState.sourceType === "solver-plans") {
-        reconcileResult = await reconcileConceptBuyerSolverPlans();
-      } else {
-        await refreshCurrentChallengeAfterConceptBuy(
-          conceptBuyerState.challenge ?? currentChallenge,
-        );
+      // Read-only price exploration happens after all permitted purchases.
+      const discovered = new Set();
+      for (const entry of exceptions) {
+        if (!isConceptBuyerTokenCurrent(token)) break;
+        if (isConceptBuyerTerminalStatus(entry.row.status) || discovered.has(entry.row.definitionId)) continue;
+        const group = getConceptBuyerGroups(selected).find(group => group.definitionId === entry.row.definitionId);
+        if (!group) continue;
+        const pending = group.rows.filter(row => !isConceptBuyerTerminalStatus(row.status));
+        if (conceptBuyerState.receipts.some(receipt => receipt.status === "pending" && receipt.definitionId === group.definitionId)) continue;
+        discovered.add(group.definitionId);
+        conceptBuyerState.progressText = `Checking ${group.name}...`; renderConceptBuyerRows();
+        const observation = await discoverConceptGroupPrice(group, token, { excluded: attempted });
+        if (!isConceptBuyerTokenCurrent(token)) break;
+        applyConceptDiscovery(group, observation);
+        for (const candidate of entries.filter(candidate => pending.includes(candidate.row))) {
+          const row = candidate.row, cap = candidate.eligible ? candidate.cap : null;
+          row.status = observation.error ? "Check failed" : observation.unitPrice && (!cap || observation.unitPrice > cap) ?
+            "Needs approval" : cap ? "None within limit" : "None seen";
+          row.message = observation.error || (!cap ? "Review the live suggestion and approve a maximum." :
+            observation.unitPrice > cap ? `Lowest seen ${formatCoins(observation.lowestSeen)}. Your maximum stays ${formatCoins(cap)}.` :
+            "No purchase completed within your approved maximum. Recheck or try again.");
+        }
+        if (observation.fatal) token.cancelled = true;
+        renderConceptBuyerRows();
       }
-      conceptBuyerState.reconciling = false;
-      renderConceptBuyerRows();
-      const boughtCount = conceptBuyerState.rows.filter(
-        (row) => row.status === "Bought",
-      ).length;
-      const unresolved = readNumeric(reconcileResult?.unresolved) ?? 0;
-      showToast({
-        type: unresolved > 0 ? "warning" : boughtCount ? "success" : "info",
-        title: cancelled ? "Concept Buying Stopped" : "Concept Buying Complete",
-        message:
-          unresolved > 0
-            ? `${boughtCount} player(s) bought, ${unresolved} still unresolved.`
-            : cancelled
-              ? `${boughtCount} player(s) bought before stopping.`
-              : `${boughtCount} player(s) bought.`,
-        timeoutMs: 3000,
-      });
+      if (sameSession() && purchased.length) {
+        conceptBuyerState.reconciling = true;
+        if (conceptBuyerState.sourceType === "solver-plans") {
+          await reconcileConceptBuyerSolverPlanRows({ rows: purchased, markResolvedRows: false, notify: true });
+        } else await refreshCurrentChallengeAfterConceptBuy(conceptBuyerState.challenge || currentChallenge);
+      }
+    } catch (error) {
+      if (sameSession()) showToast({ type: "error", title: "Buying stopped", message: error?.message || String(error) });
     } finally {
-      conceptBuyerState.reconciling = false;
-      conceptBuyerState.buying = false;
-      conceptBuyerState.stopping = false;
-      renderConceptBuyerRows();
+      if (conceptBuyerState.cancelToken === token) {
+        conceptBuyerState.buying = false; conceptBuyerState.reconciling = false;
+        conceptBuyerState.stopping = false; conceptBuyerState.progressText = "";
+        renderConceptBuyerRows();
+      }
     }
   };
 
@@ -3312,6 +3022,8 @@
       return;
     }
     closeConceptBuyerOverlay({ force: true });
+    hookConceptPurchaseSubmission();
+    const previousFocus = document.activeElement;
     ensureSolveButtonStyles();
     const overlay = document.createElement("div");
     overlay.id = "ea-data-concept-buyer-overlay";
@@ -3327,9 +3039,14 @@
           <button type="button" class="ea-data-concept-buyer-close" data-action="close" aria-label="Close">&times;</button>
         </div>
         <div class="ea-data-concept-buyer-help">
-          <span>Exact mode only buys listed buy-now prices.</span>
-          <span>Incremental mode treats each generated value as a max buy cap.</span>
-          <span>Each player can use its own method.</span>
+          <span>Check prices gathers live listings. Buy selected searches again and buys within your limits.</span>
+          <label>Price allowance
+            <select data-concept-allowance aria-label="Session price allowance">
+              <option value="0">0% · no extra</option><option value="10">10%</option><option value="custom">Custom</option>
+            </select>
+          </label>
+          <input type="number" min="0" max="100" step="1" data-concept-custom aria-label="Custom price allowance percent" hidden>
+          <span class="ea-data-concept-buyer-meta">Above the displayed reference. Your manual maximum always wins.</span>
         </div>
         <div class="ea-data-concept-buyer-body">
           <table class="ea-data-concept-buyer-table">
@@ -3337,9 +3054,9 @@
               <tr>
                 <th>Buy</th>
                 <th>Player</th>
-                <th>Fetched Price</th>
-                <th>Buy Method</th>
-                <th>Availability</th>
+                <th>Estimated price</th>
+                <th>Lowest seen</th>
+                <th>Max per card</th>
                 <th>Status</th>
               </tr>
             </thead>
@@ -3348,41 +3065,69 @@
         </div>
         <div class="ea-data-concept-buyer-footer">
           <button type="button" class="ea-data-btn ea-data-btn--info" data-action="close">Close</button>
-          <button type="button" class="ea-data-btn ea-data-btn--info" data-action="check-market">Check Market</button>
-          <button type="button" class="ea-data-btn ea-data-btn--success" data-action="start-buying">Start Buying</button>
+          <button type="button" class="ea-data-btn ea-data-btn--info" data-action="recover-purchases" hidden>Check purchase status</button>
+          <button type="button" class="ea-data-btn ea-data-btn--info" data-action="check-market">Check prices</button>
+          <button type="button" class="ea-data-btn ea-data-btn--success" data-action="start-buying">Buy selected</button>
+          <button type="button" class="ea-data-btn ea-data-btn--info" data-action="stop" hidden>Stop</button>
         </div>
       </div>
     `;
     document.body.append(overlay);
     conceptBuyerState.overlay = overlay;
+    conceptBuyerState.context = getPriceActionContext();
+    conceptBuyerState.previousFocus = previousFocus;
+    conceptBuyerState.receipts = [];
     conceptBuyerState.challenge = challenge;
     conceptBuyerState.sourceType = sourceType;
     conceptBuyerState.sourceContext = sourceContext;
-    conceptBuyerState.rows = makeConceptBuyerRows(conceptEntries);
+    conceptBuyerState.rows = makeConceptBuyerRows(conceptEntries, getConceptPurchaseOwnerId(challenge));
     conceptBuyerState.conceptItems = conceptEntries.map((entry) => entry.item);
     conceptBuyerState.checking = false;
     conceptBuyerState.buying = false;
     conceptBuyerState.reconciling = false;
     conceptBuyerState.cancelToken = { cancelled: false };
+    const openingRows = conceptBuyerState.rows;
+    try { conceptBuyerState.allowancePercent = normalizeConceptAllowance((await getSolverSettingsForChallenge(null)).conceptPriceAllowancePercent); }
+    catch { conceptBuyerState.allowancePercent = 10; }
+    if (openingRows !== conceptBuyerState.rows || conceptBuyerState.overlay !== overlay) return;
+    const allowance = overlay.querySelector('[data-concept-allowance]');
+    const custom = overlay.querySelector('[data-concept-custom]');
+    allowance.value = [0, 10].includes(conceptBuyerState.allowancePercent) ? String(conceptBuyerState.allowancePercent) : "custom";
+    custom.value = conceptBuyerState.allowancePercent; custom.hidden = allowance.value !== "custom";
+    const updateAllowance = () => {
+      custom.hidden = allowance.value !== "custom";
+      conceptBuyerState.allowancePercent = normalizeConceptAllowance(allowance.value === "custom" ? custom.value : allowance.value);
+      applyConceptAllowance(); renderConceptBuyerRows();
+    };
+    allowance.addEventListener("change", updateAllowance); custom.addEventListener("change", updateAllowance);
+    overlay.querySelector('[data-action="stop"]').addEventListener("click", stopConceptBuyerOperation);
+    overlay.querySelector('[data-action="recover-purchases"]').addEventListener("click", async () => {
+      try { await loadConceptPurchaseRecovery(); } catch (error) {
+        showToast({ type: "error", title: "Recovery unavailable", message: error.message });
+      }
+      renderConceptBuyerRows();
+    });
     for (const closeButton of overlay.querySelectorAll('[data-action="close"]')) {
       closeButton.addEventListener("click", () => closeConceptBuyerOverlay());
     }
     overlay
       .querySelector('[data-action="check-market"]')
-      ?.addEventListener("click", () => {
-        if (conceptBuyerState.checking) {
-          conceptBuyerState.cancelToken.cancelled = true;
-          conceptBuyerState.stopping = true;
-          updateConceptBuyerSummary();
-          return;
-        }
-        checkConceptBuyerAvailability();
-      });
+      ?.addEventListener("click", () => void checkConceptBuyerAvailability());
     overlay
       .querySelector('[data-action="start-buying"]')
       ?.addEventListener("click", () => buyConceptBuyerRows());
     overlay.addEventListener("click", (event) => {
       if (event.target === overlay) closeConceptBuyerOverlay();
+    });
+    overlay.addEventListener("keydown", event => {
+      if (event.key === "Escape") { event.preventDefault(); closeConceptBuyerOverlay(); }
+      if (event.key !== "Tab") return;
+      const controls = Array.from(overlay.querySelectorAll('button:not(:disabled),input:not(:disabled),select:not(:disabled),summary'))
+        .filter(element => element.getClientRects().length > 0);
+      const first = controls[0], last = controls[controls.length - 1];
+      if (event.shiftKey && (document.activeElement === first || !overlay.contains(document.activeElement))) {
+        event.preventDefault(); last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
     });
     if (sourceType === "solver-plans") {
       conceptBuyerState.reconciling = true;
@@ -3400,7 +3145,10 @@
       }
     }
     renderConceptBuyerRows();
+    try { await loadConceptPurchaseRecovery(); } catch {}
+    if (openingRows !== conceptBuyerState.rows) return;
     await hydrateConceptBuyerPrices();
+    if (openingRows === conceptBuyerState.rows) allowance.focus();
   };
 
   const openConceptBuyerForSolverPlans = async ({
@@ -3431,57 +3179,22 @@
   };
 
   const fetchPricesForPreviewRows = async (
-    rows = [],
-    { onProgress = null, onLoading = null } = {},
+    rows = [], { onProgress = null, onLoading = null, surface = null } = {},
   ) => {
     const list = attachPricesToPreviewRows(rows);
-    const missing = normalizePriceIdList(
-      list
-        .filter((row) => {
-          const meta = getEffectivePlayerPriceMeta(row);
-          return !meta || meta?.loading;
-        })
-        .map((row) => row?.priceLookupId ?? row?.definitionId),
-    );
-    if (!missing.length) return summarizePreviewRowPrices(list);
-    try {
-      if (typeof onProgress === "function") onProgress(missing.length);
-    } catch {}
-    for (const row of list) {
-      const key = row?.priceLookupId ?? row?.definitionId;
-      if (key != null && missing.includes(String(key))) {
-        row.priceMeta = { loading: true };
-      }
-    }
-    try {
-      if (typeof onLoading === "function") onLoading(list);
-    } catch {}
-    await requestPlayerPricesForIds(missing);
-    attachPricesToPreviewRows(list);
+    const ids = normalizePriceIdList(list.map(row => row?.priceLookupId ?? row?.definitionId));
+    const context = getPriceActionContext();
+    const repaint = () => {
+      if (!isPriceActionContextCurrent(context) || (surface && !surface.isConnected)) return;
+      attachPricesToPreviewRows(list);
+      try { onLoading?.(list); } catch {}
+    };
+    registerPriceSurface(surface, ids, repaint);
+    try { onProgress?.(ids.length); } catch {}
+    await requestPlayerPricesForIds(ids, { onUpdate: repaint });
     return summarizePreviewRowPrices(list);
   };
 
-  const buildRowsForSolutionEntries = (
-    entries = [],
-    { playerById = null, sortKey = "slot" } = {},
-  ) => {
-    const rows = [];
-    for (const entry of Array.isArray(entries) ? entries : []) {
-      if (entry?.status && entry.status !== "solved") continue;
-      rows.push(
-        ...buildPreviewRows({
-          solutionIds: Array.isArray(entry?.solutionIds)
-            ? entry.solutionIds
-            : [],
-          slotSolution: entry?.slotSolution ?? null,
-          playerById,
-          slotIndexToPositionName: entry?.slotIndexToPositionName ?? null,
-          sortKey,
-        }),
-      );
-    }
-    return attachPricesToPreviewRows(rows);
-  };
 
   const buildRowsForSolvedSolution = ({
     solutionIds = [],
@@ -3903,32 +3616,63 @@
   };
 
   const ACTIVE_SQUAD_TTL_MS = 60 * 1000;
-  let activeSquadDefIdsCache = null; // { at: number, defIds: number[] }
-  let activeSquadDefIdsInFlight = null;
+  let activeSquadDefIdsCache = null; // { at, defIds, generation }
+  let activeSquadDefIdsInFlight = null; // { promise, generation }
+  // Bumped on every invalidation so an older lookup can neither repopulate
+  // the cache nor be joined by later callers.
+  let activeSquadGeneration = 0;
 
   const getActiveSquadPlayerIds = async () => {
+    const generation = activeSquadGeneration;
     const cached = activeSquadDefIdsCache;
-    if (cached && Date.now() - cached.at < ACTIVE_SQUAD_TTL_MS) {
+    if (
+      cached &&
+      cached.generation === generation &&
+      Date.now() - cached.at < ACTIVE_SQUAD_TTL_MS
+    ) {
       return cached.defIds;
     }
-    if (activeSquadDefIdsInFlight) return activeSquadDefIdsInFlight;
+    if (activeSquadDefIdsInFlight?.generation === generation) {
+      return activeSquadDefIdsInFlight.promise;
+    }
 
-    activeSquadDefIdsInFlight = (async () => {
+    const promise = (async () => {
       const vm = new UTBucketedItemSearchViewModel();
-      const { data } = await observableToPromise(vm.requestActiveSquadDefIds());
-      const defIds = (data?.defIds ?? []).filter(Boolean);
-      activeSquadDefIdsCache = { at: Date.now(), defIds };
-      return defIds;
-    })()
-      .catch((error) => {
-        activeSquadDefIdsCache = null;
+      const response = await observableReadToPromise(vm.requestActiveSquadDefIds());
+      // EA supplies an empty list alongside a failed status; that is not
+      // evidence that no active-squad cards need protection.
+      const defIdList = response?.data?.defIds;
+      if (
+        response?.success === false ||
+        response?.timedOut ||
+        response?.error != null ||
+        !Array.isArray(defIdList)
+      ) {
+        const error = new Error(
+          "Could not confirm your active squad, so its players cannot be protected. Try again in a moment.",
+        );
+        error.code = "ACTIVE_SQUAD_UNAVAILABLE";
+        error.status = response?.status ?? null;
         throw error;
-      })
-      .finally(() => {
+      }
+      const defIds = defIdList.filter(Boolean);
+      if (generation === activeSquadGeneration) {
+        activeSquadDefIdsCache = { at: Date.now(), defIds, generation };
+      }
+      return defIds;
+    })().finally(() => {
+      if (activeSquadDefIdsInFlight?.promise === promise) {
         activeSquadDefIdsInFlight = null;
-      });
+      }
+    });
+    activeSquadDefIdsInFlight = { promise, generation };
+    return promise;
+  };
 
-    return activeSquadDefIdsInFlight;
+  const invalidateActiveSquadCache = () => {
+    activeSquadGeneration += 1;
+    activeSquadDefIdsCache = null;
+    activeSquadDefIdsInFlight = null;
   };
 
   const getClubPlayers = async (opts = {}) => {
@@ -4252,21 +3996,6 @@
         .filter((value) => value != null),
     );
 
-  const getDuplicatedDefIds = async (
-    includeTransfer = false,
-    { refreshUnassigned = false, unassignedItems = null } = {},
-  ) => {
-    const unassigned = Array.isArray(unassignedItems)
-      ? unassignedItems
-      : await getUnassignedItems({ refresh: refreshUnassigned });
-    let extra = [];
-    if (includeTransfer) {
-      const { unSoldItems, availableItems } = await getTransferListItems();
-      extra = (unSoldItems ?? []).concat(availableItems ?? []);
-    }
-    const all = (unassigned ?? []).concat(extra ?? []);
-    return buildDuplicateDefIdSet(all);
-  };
 
   const PLAYERS_FETCH_TTL_MS = 60 * 1000;
   const playersFetchInFlightByKey = new Map();
@@ -4785,7 +4514,7 @@
     playersFetchInFlightByKey.clear();
     playersFetchCacheByKey.clear();
     clearRawInventoryCache();
-    activeSquadDefIdsCache = null;
+    invalidateActiveSquadCache();
     if (clearWarmLookup) recentApplyLookupCache = null;
     if (bumpRevision) playersFetchCacheRevision += 1;
   };
@@ -5418,50 +5147,7 @@
     slot?.positionName ??
     null;
 
-  const buildSlotPlan = (playerSlots, challengeId) => {
-    const slots = Array.isArray(playerSlots) ? playerSlots : [];
-    const availableIndices = [];
-    const lockedIndices = [];
-    const positionIndices = [];
-    for (let index = 0; index < slots.length; index += 1) {
-      const slot = slots[index];
-      const position = resolveSlotPosition(slot);
-      const hasPosition = Boolean(position);
-      const isLocked = resolveSlotLocked(slot);
-      if (hasPosition) positionIndices.push(index);
-      const available =
-        hasPosition && (isLocked === null || isLocked === false);
-      if (available) availableIndices.push(index);
-      else if (isLocked === true) lockedIndices.push(index);
-    }
-    const plan = {
-      challengeId,
-      slotCount: slots.length,
-      availableIndices,
-      lockedIndices,
-      positionIndices,
-    };
-    log("debug", "[EA Data] Solver slot plan", {
-      challengeId,
-      slotCount: plan.slotCount,
-      availableCount: availableIndices.length,
-      lockedCount: lockedIndices.length,
-      positionCount: positionIndices.length,
-    });
-    return plan;
-  };
 
-  const getSlotPlanForChallenge = (challenge, loaded) => {
-    if (!challenge) return null;
-    if (currentSlotPlan?.challengeId === challenge.id) return currentSlotPlan;
-    const slots =
-      loaded?.data?.squad?.getPlayers?.() ??
-      loaded?.squad?.getPlayers?.() ??
-      challenge?.squad?.getPlayers?.() ??
-      [];
-    currentSlotPlan = buildSlotPlan(slots, challenge.id ?? null);
-    return currentSlotPlan;
-  };
 
   const saveChallenge = (challenge) =>
     sbcApiCall(
@@ -6314,6 +6000,51 @@
     return slots.map((slot) => resolveSlotItem(slot) ?? slot ?? null);
   };
 
+  // Verified applied identity per challenge entity. Submission compares the
+  // live squad with it, so a squad changed after apply is not submitted.
+  const verifiedApplyByChallenge = new WeakMap();
+
+  const toIdentityItem = (entry) => {
+    const item = resolveSlotItem(entry) ?? entry ?? null;
+    if (!item || typeof item !== "object") return null;
+    const concept =
+      typeof item.isConcept === "function" ? item.isConcept() : isConceptPlayerRecord(item);
+    if (concept) return null;
+    const id = item.id ?? null;
+    if (id == null || String(id) === "0") return null;
+    return { id: String(id), definitionId: item.definitionId ?? null };
+  };
+
+  const compareAppliedIdentity = (requestedEntries, loadedEntries) => {
+    const requested = experimentToArray(requestedEntries).map(toIdentityItem).filter(Boolean);
+    const loaded = experimentToArray(loadedEntries).map(toIdentityItem).filter(Boolean);
+    const unclaimed = new Map(loaded.map((item) => [item.id, item]));
+    const missing = [];
+    for (const item of requested) {
+      if (unclaimed.has(item.id)) {
+        unclaimed.delete(item.id);
+        continue;
+      }
+      missing.push(item);
+    }
+    const unresolved = [];
+    for (const item of missing) {
+      const substitute =
+        item.definitionId == null
+          ? null
+          : Array.from(unclaimed.values()).find(
+              (candidate) => String(candidate.definitionId) === String(item.definitionId),
+            );
+      if (substitute) unclaimed.delete(substitute.id);
+      else unresolved.push(item.id);
+    }
+    return {
+      ok: unresolved.length === 0,
+      missing: unresolved,
+      verifiedItems: loaded,
+    };
+  };
+
   const applyExperimentalHybridResearch = async ({
     challenge,
     solutionIds,
@@ -6424,6 +6155,14 @@
     const appliedCount = loadedItems.length;
     const isPartialApply = appliedCount < ids.length;
     const saveSucceeded = saveResult?.success === true;
+    // Matching counts are not proof: the reload must contain the items that
+    // were requested (or a same-definition copy EA canonicalised).
+    const identity = compareAppliedIdentity(playersForSet, loadedItems);
+    if (saveSucceeded && !isPartialApply && identity.ok) {
+      verifiedApplyByChallenge.set(challenge, identity.verifiedItems);
+    } else {
+      verifiedApplyByChallenge.delete(challenge);
+    }
     try {
       onApplied?.({
         challengeId: challenge?.id ?? null,
@@ -6438,15 +6177,18 @@
     } catch {}
 
     return {
-      ok: saveSucceeded && !isPartialApply,
+      ok: saveSucceeded && !isPartialApply && identity.ok,
       reason: !saveSucceeded
         ? "SAVE_FAILED"
         : isPartialApply
           ? "PARTIAL_APPLY"
-          : null,
+          : !identity.ok
+            ? "SQUAD_MISMATCH"
+            : null,
       saveResult,
       requested: ids.length,
       appliedCount,
+      mismatchedIds: identity.missing,
       movedToClub: movedCount,
       conceptIds,
       missingIds,
@@ -7190,40 +6932,6 @@
     return null;
   };
 
-  const collectNumericCandidates = (
-    obj,
-    depth = 0,
-    path = "",
-    visited = new Set(),
-  ) => {
-    const results = [];
-    if (!obj || typeof obj !== "object" || depth > 2) return results;
-    if (visited.has(obj)) return results;
-    visited.add(obj);
-
-    for (const key of Object.getOwnPropertyNames(obj)) {
-      let value;
-      try {
-        value = obj[key];
-      } catch {
-        continue;
-      }
-      const nextPath = path ? `${path}.${key}` : key;
-      if (typeof value === "number" && Number.isFinite(value)) {
-        if (/squad|player|size|count|num|min|max|required/i.test(key)) {
-          results.push({ path: nextPath, value });
-        }
-        continue;
-      }
-      if (value && typeof value === "object") {
-        results.push(
-          ...collectNumericCandidates(value, depth + 1, nextPath, visited),
-        );
-      }
-    }
-
-    return results;
-  };
 
   const getSquadSizeRequirement = (sources) => {
     const keys = [
@@ -7366,6 +7074,9 @@
     };
   };
 
+  // The single transport contract for normalized requirements. Every solve,
+  // validate and retry path uses it so grouping and challenge AND/OR metadata
+  // cannot be dropped by a local field list.
   const serializeNormalizedRequirementForSolver = (rule) => {
     if (!rule || typeof rule !== "object") return rule;
     return {
@@ -7381,6 +7092,10 @@
       scope: rule.scope ?? null,
       scopeName: rule.scopeName ?? null,
       label: rule.label ?? null,
+      requirementIndex: rule.requirementIndex ?? null,
+      groupId: rule.groupId ?? null,
+      groupSize: rule.groupSize ?? null,
+      eligibilityOperation: rule.eligibilityOperation ?? null,
     };
   };
 
@@ -7438,13 +7153,14 @@
     "all_players_chemistry_points",
     "legend_count",
     "num_trophy_required",
+    "first_owner_players_count",
   ]);
 
   const normalizeRequirementsToRulesFromList = (requirements) => {
     const raw = Array.isArray(requirements) ? requirements : [];
     if (!raw.length) return [];
 
-    return raw.flatMap((req) => {
+    return raw.flatMap((req, requirementIndex) => {
       if (!req) return [];
       const scope =
         req.scope ??
@@ -7460,9 +7176,21 @@
           : (req.buildString ?? req.label ?? null);
 
       const kvPairs = readKvPairs(req);
+      // EA combined requirements (several keys in one requirement) count
+      // players matching every key. Keep the leaves for discovery hints but
+      // bind them with a shared group so the solver evaluates the conjunction.
+      // Attribute/academy requirements stay as independent unsupported leaves.
+      const kvKeys = kvPairs.map(({ key }) =>
+        typeof key === "string" ? parseInt(key, 10) : key,
+      );
+      const isCombinedGroup =
+        kvPairs.length > 1 &&
+        !kvKeys.some((key) => key === 40 || key === 41 || key === -1);
+      const groupId = isCombinedGroup ? "req_" + requirementIndex : null;
       if (!kvPairs.length) {
         return [
           {
+            requirementIndex,
             type: null,
             key: null,
             keyName: null,
@@ -7557,15 +7285,14 @@
           scope,
           scopeName,
           label,
+          requirementIndex,
+          groupId,
+          groupSize: groupId ? kvPairs.length : null,
         };
       });
     });
   };
 
-  const normalizeRequirementsToRules = (source) => {
-    const raw = Array.isArray(source) ? source : extractRequirements(source);
-    return normalizeRequirementsToRulesFromList(raw);
-  };
 
   const loadChallenge = async (challenge, useDao = false, options = {}) => {
     if (!challenge) return { data: null };
@@ -7582,7 +7309,7 @@
       result = await sbcApiCall(
         "loadChallenge.dao",
         () =>
-          observableToPromise(
+          observableReadToPromise(
             services.SBC.sbcDAO.loadChallenge(challenge.id, inProgress),
           ),
         { minGapMs: SBC_AUTOMATION_MIN_GAP_MS, maxAttempts: 2 },
@@ -7590,7 +7317,7 @@
     } else {
       result = await sbcApiCall(
         "loadChallenge",
-        () => observableToPromise(services.SBC.loadChallenge(challenge)),
+        () => observableReadToPromise(services.SBC.loadChallenge(challenge)),
         { minGapMs: SBC_AUTOMATION_MIN_GAP_MS, maxAttempts: 2 },
       );
     }
@@ -7599,7 +7326,7 @@
     if (!requirements && services.SBC?.loadChallenge) {
       const fallback = await sbcApiCall(
         "loadChallenge.fallback",
-        () => observableToPromise(services.SBC.loadChallenge(challenge)),
+        () => observableReadToPromise(services.SBC.loadChallenge(challenge)),
         { minGapMs: SBC_AUTOMATION_MIN_GAP_MS, maxAttempts: 2 },
       );
       if (fallback?.data && !result?.data) result = fallback;
@@ -7636,14 +7363,36 @@
     const deduped = dedupeSquadSizeRequirements(synthetic);
     const requirements = normalizeRequirements(deduped);
     const requirementsParsed = requirements;
-    const requirementsNormalized =
-      normalizeRequirementsToRulesFromList(requirements);
+    const eligibilityOperation = readChallengeEligibilityOperation(
+      challenge,
+      loadedData,
+    );
+    const requirementsNormalized = normalizeRequirementsToRulesFromList(
+      requirements,
+    ).map((rule) => ({ ...rule, eligibilityOperation }));
     return {
       requirements,
       requirementsParsed,
       requirementsNormalized,
       squadSize,
+      eligibilityOperation,
     };
+  };
+
+  // UTSBCChallengeEntity.meetsRequirements uses OR only when the challenge's
+  // eligibilityOperation is OR; anything else is AND.
+  const readChallengeEligibilityOperation = (challenge, loadedData) => {
+    const candidates = [
+      challenge?.eligibilityOperation,
+      loadedData?.data?.eligibilityOperation,
+      loadedData?.eligibilityOperation,
+      loadedData?.challenge?.eligibilityOperation,
+    ];
+    for (const value of candidates) {
+      const text = value == null ? "" : String(value).trim().toUpperCase();
+      if (text === "OR" || text === "AND") return text;
+    }
+    return "AND";
   };
 
   const buildChallengeSlotsForSolver = (
@@ -7859,7 +7608,6 @@
   let solverBridgeReady = false;
   let solverBridgeInitPromise = null;
   let solverBridgeError = null;
-  let currentSlotPlan = null;
   let currentSbcOverviewView = null;
   let currentSbcDetailView = null;
   let currentSbcChallengesView = null;
@@ -7916,15 +7664,14 @@
   const PREF_BRIDGE_RES = "EA_DATA_PREF_RES";
   const PRICE_BRIDGE_REQUEST = "EA_DATA_PRICE_REQUEST";
   const PRICE_BRIDGE_RESPONSE = "EA_DATA_PRICE_RESPONSE";
+  const PURCHASE_BRIDGE_REQUEST = "EA_DATA_PURCHASE_RECEIPT_REQUEST";
+  const PURCHASE_BRIDGE_RESPONSE = "EA_DATA_PURCHASE_RECEIPT_RESPONSE";
   const FUTGG_PLAYERS_BRIDGE_REQUEST = "EA_DATA_FUTGG_PLAYERS_REQUEST";
   const FUTGG_PLAYERS_BRIDGE_RESPONSE = "EA_DATA_FUTGG_PLAYERS_RESPONSE";
   const PREF_STORAGE_KEY = "eaData.preferences.v1";
   const PREF_BRIDGE_TIMEOUT_MS = 3500;
   const PRICE_BRIDGE_TIMEOUT_MS = 25000;
   const PRICE_BRIDGE_BATCH_SIZE = 1000;
-  const PRICE_BRIDGE_MAX_CONCURRENT_BATCHES = 2;
-  const PRICE_BRIDGE_BATCH_DELAY_MS = 0;
-  const PRICE_CACHE_TTL_MS = 10 * 60 * 1000;
   const PAGE_BRIDGE_TIMEOUT_MS = 12000;
   const PREF_CACHE_TTL_MS = 10 * 1000;
   const CHANGELOG_DATA_PATH = "data/changelog.json";
@@ -7943,8 +7690,13 @@
   let preferencesCache = null; // { at: number, value: object }
   let preferencesInFlight = null;
   let changelogCache = null;
-  const playerPriceCache = new Map(); // playerId(string) -> FUT.GG price metadata
-  const playerPriceInFlightKeys = new Set();
+  const playerPriceCache = new Map(); // bounded market projections; worker owns freshness
+  const purchaseBridgeRequests = new Map();
+  const priceSurfaceDemands = new Map();
+  let priceSurfaceTimer = null;
+  let priceActionPersona = null;
+  let priceActionKey = null;
+  let priceActionEpoch = 0;
   const playerPriceInFlightPromises = new Map(); // playerId(string) -> Promise
   let changelogInFlight = null;
   let topbarSupportObserver = null;
@@ -9017,21 +8769,6 @@
     return whatsNewAutoOpenCheckInFlight;
   };
 
-  const resolveAppSettingsActionsRoot = (view) => {
-    if (!view) return null;
-    const roots = [
-      view?.getRootElement?.(),
-      view?._root,
-      view?.root,
-      view?.__root,
-    ];
-    for (const root of roots) {
-      if (!root || typeof root.querySelector !== "function") continue;
-      const actions = root.querySelector(".ut-app-settings-actions");
-      if (actions && typeof actions.appendChild === "function") return actions;
-    }
-    return null;
-  };
 
   const cleanupGlobalSettingsSection = (view) => {
     if (!view) return;
@@ -9952,18 +9689,6 @@
     };
   };
 
-  const isGroupSbcChallenge = (challenge) => {
-    if (!challenge?.setId) return false;
-    try {
-      const info = getSbcSetRepeatabilityInfo(challenge.setId, {
-        unlimitedDefault: 50,
-        clampMax: 50,
-      });
-      const count = readNumeric(info?.challengesCount);
-      return count != null && count > 1;
-    } catch {}
-    return false;
-  };
 
   const isGroupSbcSet = (setLike) => {
     const setId =
@@ -10583,7 +10308,67 @@
     };
   };
 
-  const submitSbcChallenge = async (challenge) => {
+  const readSquadItemsForSubmit = (challenge) =>
+    Array.isArray(challenge?.squad?.getPlayers?.())
+      ? challenge.squad
+          .getPlayers()
+          .map((slot) => resolveSlotItem(slot) ?? slot ?? null)
+      : [];
+
+  // Final local validity, bound to the actual hydrated squad: no concepts,
+  // the expected items, the same account/run context, and EA's own
+  // UTSBCChallengeEntity.canSubmit() (eligible squad + requirements + not
+  // expired). Missing native validators fail closed.
+  const verifySubmittableChallenge = (
+    challenge,
+    { purchaseContext = null, expectedItemIds = null } = {},
+  ) => {
+    if (purchaseContext && !isPriceActionContextCurrent(purchaseContext)) {
+      return { ok: false, code: "EA_SUBMIT_CONTEXT_CHANGED",
+        message: "The account or session changed before submission." };
+    }
+    const items = readSquadItemsForSubmit(challenge);
+    const concepts = items.filter((item) =>
+      typeof item?.isConcept === "function" ? item.isConcept() : isConceptPlayerRecord(item),
+    );
+    if (concepts.length) {
+      return { ok: false, code: "EA_SUBMIT_CONCEPT_PLAYERS",
+        message: `${concepts.length} concept player(s) are still in the squad.` };
+    }
+    const expected = Array.isArray(expectedItemIds) && expectedItemIds.length
+      ? expectedItemIds.map((id) => ({ id: String(id), definitionId: null }))
+      : verifiedApplyByChallenge.get(challenge) ?? null;
+    if (expected) {
+      const identity = compareAppliedIdentity(expected, items);
+      if (!identity.ok) {
+        return { ok: false, code: "EA_SUBMIT_SQUAD_MISMATCH", missing: identity.missing,
+          message: `${identity.missing.length} applied player(s) are no longer in the squad.` };
+      }
+    }
+    let canSubmit = null;
+    try {
+      if (typeof challenge?.canSubmit === "function") {
+        canSubmit = Boolean(challenge.canSubmit());
+      } else if (typeof challenge?.meetsRequirements === "function") {
+        canSubmit = Boolean(challenge.meetsRequirements());
+      }
+    } catch (error) {
+      log("debug", "[EA Data] Native submit validation threw", error);
+      canSubmit = false;
+    }
+    if (canSubmit !== true) {
+      return { ok: false, code: canSubmit == null ? "EA_SUBMIT_UNVERIFIABLE" : "EA_SUBMIT_INVALID_SQUAD",
+        message: canSubmit == null
+          ? "The squad could not be validated before submission."
+          : "EA reports that the saved squad does not meet the requirements." };
+    }
+    return { ok: true, code: null };
+  };
+
+  const submitSbcChallenge = async (
+    challenge,
+    { purchaseOwnerId = null, expectedItemIds = null } = {},
+  ) => {
     if (!challenge) throw new Error("Missing challenge");
     const squadItems = Array.isArray(challenge?.squad?.getPlayers?.())
       ? challenge.squad
@@ -10605,6 +10390,9 @@
       error.conceptCount = conceptItems.length;
       throw error;
     }
+    const purchaseContext = getPriceActionContext();
+    const purchaseCompletionBefore = Date.now();
+    const purchaseOwnerIds = [getConceptPurchaseOwnerId(challenge), purchaseOwnerId].filter(Boolean);
     const setEntity = await ensureSbcSetById(challenge.setId);
     if (!setEntity) throw new Error("SBC set not found");
     if (!services?.SBC?.submitChallenge) {
@@ -10613,8 +10401,24 @@
     const chemistryEnabled = Boolean(services?.Chemistry?.isFeatureEnabled?.());
     const result = await sbcApiCall(
       "submitChallenge",
-      () =>
-        observableToPromise(
+      () => {
+        // Validate after queue pacing and immediately before dispatch: the
+        // native service saves and submits without consulting canSubmit().
+        const verdict = verifySubmittableChallenge(challenge, {
+          purchaseContext,
+          expectedItemIds,
+        });
+        if (!verdict.ok) {
+          log("info", "[EA Data] Submission blocked by final validation", verdict);
+          return {
+            success: false,
+            error: verdict.code,
+            status: null,
+            data: null,
+            validation: verdict,
+          };
+        }
+        return observableToPromise(
           services.SBC.submitChallenge(
             challenge,
             setEntity,
@@ -10623,10 +10427,14 @@
             true,
             true,
           ),
-        ),
+        );
+      },
       { minGapMs: SBC_AUTOMATION_SUBMIT_MIN_GAP_MS, maxAttempts: 1 },
     );
     if (result?.success === true) {
+      try { await callPurchaseReceiptBridge({ action: "complete", contextKey: purchaseContext.key,
+        ownerIds: purchaseOwnerIds, before: purchaseCompletionBefore }); }
+      catch (error) { log("debug", "[EA Data] Purchase allocation completion pending", error); }
       forgetRecentConceptPurchaseItems(squadItems);
       markPendingCompletionAutoFetch({
         setId: challenge?.setId ?? setEntity?.id ?? null,
@@ -10641,84 +10449,6 @@
     return result;
   };
 
-  const clearSbcSquad = async (challenge) => {
-    if (!challenge) throw new Error("Missing challenge");
-    let hadAnyRemovablePlayers = false;
-    let squad = null;
-
-    try {
-      const loaded = await loadChallenge(challenge, true, {
-        force: true,
-      });
-      squad =
-        challenge?.squad ??
-        loaded?.data?.squad ??
-        loaded?.squad ??
-        (typeof challenge?.getSquad === "function"
-          ? challenge.getSquad()
-          : null);
-    } catch {}
-
-    if (!squad) {
-      return {
-        success: false,
-        status: null,
-        error: "SQUAD_UNAVAILABLE",
-        data: null,
-      };
-    }
-
-    try {
-      const slots = squad?.getPlayers?.() ?? [];
-      if (
-        Array.isArray(slots) &&
-        slots.length &&
-        typeof squad?.setPlayers === "function"
-      ) {
-        const list = new Array(slots.length).fill(null);
-        for (let index = 0; index < slots.length; index += 1) {
-          const slot = squad?.getSlot?.(index) ?? slots[index];
-          const item = resolveSlotItem(slot);
-          const isBrick = resolveSlotBrick(slot);
-          const isLocked = resolveSlotLocked(slot);
-          if (isBrick || isLocked === true) {
-            list[index] = item ?? null;
-            continue;
-          }
-          if (resolveSlotValid(slot, item)) {
-            hadAnyRemovablePlayers = true;
-          }
-        }
-        // Clear editable slots without disturbing locked/brick slots.
-        squad.setPlayers(list, true);
-      } else {
-        for (const slot of slots) {
-          const item = resolveSlotItem(slot);
-          const isBrick = resolveSlotBrick(slot);
-          const isLocked = resolveSlotLocked(slot);
-          if (isBrick || isLocked === true) continue;
-          if (resolveSlotValid(slot, item)) {
-            hadAnyRemovablePlayers = true;
-            break;
-          }
-        }
-        squad?.removeAllItems?.();
-      }
-    } catch {}
-
-    // Avoid saving an already-empty squad: some SBCs can reject this with 403.
-    if (!hadAnyRemovablePlayers) {
-      return {
-        success: true,
-        status: null,
-        error: null,
-        data: null,
-        skipped: true,
-      };
-    }
-
-    return saveChallenge(challenge);
-  };
 
   const ensureMultiSolveOverlay = () => {
     ensureSolveButtonStyles();
@@ -11430,7 +11160,7 @@
         pricePill.className = "ea-data-pill ea-data-pill--rating";
         pricePill.textContent =
           priceSummary.priced > 0
-            ? `Total ${formatCoinAmount(priceSummary.total)}`
+            ? `Known value ${formatCoinAmount(priceSummary.total)}${priceSummary.stale ? ` (${priceSummary.stale} stale)` : ""}`
             : "Total n/a";
         topRight.append(pricePill);
 
@@ -11816,23 +11546,7 @@
       );
       const safeRequirementsNormalized = (
         payload?.openChallenge?.requirementsNormalized ?? []
-      ).map((rule) => {
-        if (!rule || typeof rule !== "object") return rule;
-        return {
-          type: rule.type ?? null,
-          key: rule.key ?? null,
-          keyName: rule.keyName ?? null,
-          keyNameNormalized: rule.keyNameNormalized ?? null,
-          typeSource: rule.typeSource ?? null,
-          op: rule.op ?? null,
-          count: rule.count ?? null,
-          derivedCount: rule.derivedCount ?? null,
-          value: rule.value ?? null,
-          scope: rule.scope ?? null,
-          scopeName: rule.scopeName ?? null,
-          label: rule.label ?? null,
-        };
-      });
+      ).map(serializeNormalizedRequirementForSolver);
       return { safeRequirements, safeRequirementsNormalized };
     };
 
@@ -12053,6 +11767,7 @@
               slotIndexToPositionName,
             }),
             {
+              surface: multiSolveOverlayState?.overlay,
               onLoading: () => renderSolutions(),
               onProgress: (count) =>
                 setStatus(
@@ -12190,7 +11905,7 @@
           refreshOpenChallengeUI(challengeEntity);
 
           setStatus(`(${i + 1}/${solutions.length}) Submitting...`);
-          const submitRes = await submitSbcChallenge(challengeEntity);
+          const submitRes = await submitSbcChallenge(challengeEntity, { purchaseOwnerId: sol.conceptPurchaseOwnerId });
           if (!submitRes?.success) {
             const statusNum =
               parseStatusNumber(submitRes?.status) ??
@@ -12202,7 +11917,9 @@
             }
             const code = submitRes?.error ?? "SUBMIT_FAILED";
             throw new Error(
-              `Submit failed (status ${statusNum ?? "?"}, error ${code})`,
+              submitRes?.validation?.message
+                ? `Submit blocked: ${submitRes.validation.message}`
+                : `Submit failed (status ${statusNum ?? "?"}, error ${code})`,
             );
           }
           submitted += 1;
@@ -14104,7 +13821,7 @@
           pricePill.className = "ea-data-pill ea-data-pill--rating";
           pricePill.textContent =
             priceSummary.priced > 0
-              ? `Total ${formatCoinAmount(priceSummary.total)}`
+            ? `Known value ${formatCoinAmount(priceSummary.total)}${priceSummary.stale ? ` (${priceSummary.stale} stale)` : ""}`
               : "Total n/a";
           topRight.append(pricePill);
 
@@ -14554,7 +14271,7 @@
         pricePill.className = "ea-data-pill ea-data-pill--rating";
         pricePill.textContent =
           priceSummary.priced > 0
-            ? `Total ${formatCoinAmount(priceSummary.total)}`
+            ? `Known value ${formatCoinAmount(priceSummary.total)}${priceSummary.stale ? ` (${priceSummary.stale} stale)` : ""}`
             : "Total n/a";
         topRight.append(pricePill);
 
@@ -15726,6 +15443,7 @@
                   slotIndexToPositionName: entry.slotIndexToPositionName,
                 }),
                 {
+                  surface: setSolveOverlayState?.overlay,
                   onLoading: () => renderEntries(),
                   onProgress: (count) =>
                     setStatus(
@@ -16039,6 +15757,7 @@
                 slotIndexToPositionName: entry.slotIndexToPositionName,
               }),
               {
+                surface: setSolveOverlayState?.overlay,
                 onLoading: () => renderEntries(),
                 onProgress: (count) =>
                   setStatus(
@@ -16350,7 +16069,7 @@
                   ? `(Cycle ${batch.cycleIndex}) (${i + 1}/${batchEntries.length}) Submitting ${challengeName}...`
                   : `(${i + 1}/${batchEntries.length}) Submitting ${challengeName}...`,
               );
-              const submitRes = await submitSbcChallenge(challengeEntity);
+              const submitRes = await submitSbcChallenge(challengeEntity, { purchaseOwnerId: entry.conceptPurchaseOwnerId });
               if (!submitRes?.success) {
                 const statusNum =
                   parseStatusNumber(submitRes?.status) ??
@@ -16362,7 +16081,9 @@
                 }
                 const code = submitRes?.error ?? "SUBMIT_FAILED";
                 throw new Error(
-                  `Submit failed for ${challengeName} (status ${statusNum ?? "?"}, error ${code})`,
+                  submitRes?.validation?.message
+                    ? `Submit blocked for ${challengeName}: ${submitRes.validation.message}`
+                    : `Submit failed for ${challengeName} (status ${statusNum ?? "?"}, error ${code})`,
                 );
               }
               entry.submitState = "submitted";
@@ -16525,11 +16246,13 @@
                       : `(${i + 1}/${batchEntries.length}) Submitting ${challengeName} (retry)...`,
                   );
                   const retrySubmitRes =
-                    await submitSbcChallenge(challengeEntity);
+                    await submitSbcChallenge(challengeEntity, { purchaseOwnerId: entry.conceptPurchaseOwnerId });
                   if (!retrySubmitRes?.success) {
                     const retryCode = retrySubmitRes?.error ?? "SUBMIT_FAILED";
                     throw new Error(
-                      `Retry submit failed for ${challengeName} (error ${retryCode})`,
+                      retrySubmitRes?.validation?.message
+                        ? `Submit blocked for ${challengeName}: ${retrySubmitRes.validation.message}`
+                        : `Retry submit failed for ${challengeName} (error ${retryCode})`,
                     );
                   }
                   entry.submitState = "submitted";
@@ -20636,7 +20359,7 @@
       notifyPhase("submitting", `Submitting ${challengeName}...`);
       let submitResult = null;
       try {
-        submitResult = await submitSbcChallenge(hydratedChallenge);
+        submitResult = await submitSbcChallenge(hydratedChallenge, { purchaseOwnerId: plannedSubmission.conceptPurchaseOwnerId });
         log("debug", "[EA Data] Sequence submit result", {
           ...getSubmissionSquadDiagnostics(),
           success: Boolean(submitResult?.success),
@@ -20661,7 +20384,7 @@
           } catch {}
           refreshSubmissionChallengeState();
           notifyPhase("submitting", `Submitting ${challengeName}...`);
-          submitResult = await submitSbcChallenge(hydratedChallenge);
+          submitResult = await submitSbcChallenge(hydratedChallenge, { purchaseOwnerId: plannedSubmission.conceptPurchaseOwnerId });
           log("debug", "[EA Data] Sequence submit retry result", {
             ...getSubmissionSquadDiagnostics(),
             success: Boolean(submitResult?.success),
@@ -20692,7 +20415,9 @@
       if (!submitResult?.success) {
         const errorCode =
           submitResult?.error ?? submitResult?.status ?? "unknown";
-        const reason = `Submit failed (${errorCode}).`;
+        const reason = submitResult?.validation?.message
+          ? `was not submitted: ${submitResult.validation.message}`
+          : `Submit failed (${errorCode}).`;
         markRunProgressPhase(
           sequenceSolveOverlayState?.runState,
           progressAttemptKey,
@@ -20728,6 +20453,7 @@
         if (usedEntry?.rows?.length) {
           notifyPhase("pricing", `Fetching prices for ${challengeName}...`);
           await fetchPricesForPreviewRows(usedEntry.rows, {
+            surface: sequenceSolveOverlayState?.overlay,
             onLoading: () =>
               sequenceSolveOverlayState?.renderExecutionPanel?.(),
             onProgress: (count) =>
@@ -21121,6 +20847,7 @@
           sanitizeDisplayText(descriptor?.challengeName) ??
           null,
         playerById: stepPlayerById,
+        validationContext: solveResult?.stats?.validationContext ?? null,
         requiresConcepts,
         submitReady: !requiresConcepts,
         conceptCount,
@@ -21141,6 +20868,7 @@
         if (usedEntry?.rows?.length) {
           notifyPhase("pricing", `Fetching prices for ${challengeName}...`);
           await fetchPricesForPreviewRows(usedEntry.rows, {
+            surface: sequenceSolveOverlayState?.overlay,
             onLoading: () =>
               sequenceSolveOverlayState?.renderExecutionPanel?.(),
             onProgress: (count) =>
@@ -21181,6 +20909,7 @@
         if (usedEntry?.rows?.length) {
           notifyPhase("pricing", `Fetching prices for ${challengeName}...`);
           await fetchPricesForPreviewRows(usedEntry.rows, {
+            surface: sequenceSolveOverlayState?.overlay,
             onLoading: () =>
               sequenceSolveOverlayState?.renderExecutionPanel?.(),
             onProgress: (count) =>
@@ -23050,23 +22779,7 @@
           ),
           safeRequirementsNormalized: (
             openChallenge?.requirementsNormalized ?? []
-          ).map((rule) => {
-            if (!rule || typeof rule !== "object") return rule;
-            return {
-              type: rule.type ?? null,
-              key: rule.key ?? null,
-              keyName: rule.keyName ?? null,
-              keyNameNormalized: rule.keyNameNormalized ?? null,
-              typeSource: rule.typeSource ?? null,
-              op: rule.op ?? null,
-              count: rule.count ?? null,
-              derivedCount: rule.derivedCount ?? null,
-              value: rule.value ?? null,
-              scope: rule.scope ?? null,
-              scopeName: rule.scopeName ?? null,
-              label: rule.label ?? null,
-            };
-          }),
+          ).map(serializeNormalizedRequirementForSolver),
         });
         const { safeRequirements, safeRequirementsNormalized } =
           serializeSolveRequirements(payload?.openChallenge ?? null);
@@ -24599,6 +24312,7 @@
   };
 
   const SETTINGS_PATHS = Object.freeze({
+    SOLVER_CONCEPT_PRICE_ALLOWANCE: "solver.conceptPriceAllowancePercent",
     SOLVER_RATING_RANGE: "solver.ratingRange",
     SOLVER_ALLOWED_CARD_BUCKETS: "solver.allowedCardBuckets",
     SOLVER_USE_UNASSIGNED: "solver.useUnassigned",
@@ -24618,6 +24332,7 @@
   });
   const SETTINGS_DEFAULTS = Object.freeze({
     solver: Object.freeze({
+      conceptPriceAllowancePercent: 10,
       ratingRange: Object.freeze({
         ratingMin: 0,
         ratingMax: 99,
@@ -24663,7 +24378,7 @@
       path: SETTINGS_PATHS.SOLVER_EXCLUDE_TRADABLE,
       idSuffix: "exclude-tradable",
       label: "Exclude Tradable",
-      help: "Avoid using tradable players unless they are locked into the squad.",
+      help: "Avoid using tradable players unless they are locked into the squad. With Use Unassigned on, duplicate and unassigned copies are still used.",
       scopes: Object.freeze(["challenge", "global", "multi", "set"]),
       legacyKeys: Object.freeze([]),
     }),
@@ -25236,6 +24951,9 @@
 
     const normalized = {};
     const solver = {};
+    if (solverRaw.conceptPriceAllowancePercent != null) {
+      solver.conceptPriceAllowancePercent = Math.round(Math.min(100, Math.max(0, readNumeric(solverRaw.conceptPriceAllowancePercent) ?? 10)));
+    }
     if (ratingRange) solver.ratingRange = ratingRange;
     const allowedCardBuckets = readOptionalCardBucketList(
       solverRaw?.allowedCardBuckets ??
@@ -25295,6 +25013,7 @@
   };
 
   const getSettingDefault = (path) => {
+    if (path === SETTINGS_PATHS.SOLVER_CONCEPT_PRICE_ALLOWANCE) return 10;
     if (path === SETTINGS_PATHS.SOLVER_RATING_RANGE) {
       return normalizeRatingRange(SETTINGS_DEFAULTS.solver.ratingRange);
     }
@@ -25347,6 +25066,7 @@
   };
 
   const normalizeSettingValueForPath = (path, value) => {
+    if (path === SETTINGS_PATHS.SOLVER_CONCEPT_PRICE_ALLOWANCE) return Math.round(Math.min(100, Math.max(0, readNumeric(value) ?? 10)));
     if (path === SETTINGS_PATHS.SOLVER_RATING_RANGE) {
       return normalizeRatingRange(value);
     }
@@ -25417,6 +25137,7 @@
       legacyRange: isLegacy,
     });
     const globalDefaults = [
+      SETTINGS_PATHS.SOLVER_CONCEPT_PRICE_ALLOWANCE,
       SETTINGS_PATHS.SOLVER_RATING_RANGE,
       SETTINGS_PATHS.SOLVER_ALLOWED_CARD_BUCKETS,
       ...SOLVER_TOGGLE_FIELDS.map((field) => field.path),
@@ -25612,24 +25333,9 @@
     return savePreferences(next);
   };
 
-  const setChallengeSetting = async (challengeId, path, value) => {
-    if (challengeId == null) throw new Error("Missing challengeId");
-    const prefs = await getPreferences();
-    const next = clonePlainObject(prefs);
-    if (!next.perChallenge || typeof next.perChallenge !== "object") {
-      next.perChallenge = {};
-    }
-    const key = String(challengeId);
-    const scope =
-      next.perChallenge[key] && typeof next.perChallenge[key] === "object"
-        ? next.perChallenge[key]
-        : {};
-    setSettingByPathMut(scope, path, normalizeSettingValueForPath(path, value));
-    next.perChallenge[key] = scope;
-    return savePreferences(next);
-  };
 
   const getDefaultSolverSettings = () => ({
+    conceptPriceAllowancePercent: 10,
     ratingRange: getSettingDefault(SETTINGS_PATHS.SOLVER_RATING_RANGE),
     allowedCardBuckets: getSettingDefault(
       SETTINGS_PATHS.SOLVER_ALLOWED_CARD_BUCKETS,
@@ -25702,6 +25408,8 @@
     );
     return {
       ratingRange: normalizeRatingRange(ratingRangeRaw ?? fallbackRange),
+      conceptPriceAllowancePercent: Math.round(Math.min(100, Math.max(0,
+        readNumeric(raw.conceptPriceAllowancePercent) ?? readNumeric(fallbackSettings.conceptPriceAllowancePercent) ?? 10))),
       allowedCardBuckets,
       ...normalizedPool,
       excludedPlayerIds,
@@ -25721,6 +25429,7 @@
       defaults,
     );
     const resolved = {
+      conceptPriceAllowancePercent: globalDefaults.conceptPriceAllowancePercent,
       ratingRange: resolveEffectiveSettingFromPreferences(prefs, {
         challengeId,
         sessionScope,
@@ -25805,6 +25514,7 @@
     const prefs = await getPreferences();
     const next = clonePlainObject(prefs);
     if (!next.global || typeof next.global !== "object") next.global = {};
+    setSettingByPathMut(next.global, SETTINGS_PATHS.SOLVER_CONCEPT_PRICE_ALLOWANCE, normalized.conceptPriceAllowancePercent);
     setSettingByPathMut(
       next.global,
       SETTINGS_PATHS.SOLVER_RATING_RANGE,
@@ -26411,7 +26121,6 @@
     });
   };
 
-  const getSequencePlans = async () => (await getSequencePlanStore()).plans;
 
   const saveSequencePlanStore = async (store) => {
     const prefs = await getPreferences();
@@ -26437,12 +26146,6 @@
     });
   };
 
-  const saveSequencePlans = async (plans, { activePlanId = null } = {}) =>
-    saveSequencePlanStore({
-      version: SEQUENCE_PLAN_STORE_VERSION,
-      activePlanId,
-      plans: Array.isArray(plans) ? plans : [],
-    });
 
   const resetGlobalSolverSettings = async () =>
     setGlobalSolverSettings(getDefaultSolverSettings());
@@ -26457,12 +26160,6 @@
       })
     ).ratingRange;
 
-  const setRatingRangeForChallenge = async (challengeId, range) =>
-    setChallengeSetting(
-      challengeId,
-      SETTINGS_PATHS.SOLVER_RATING_RANGE,
-      normalizeRatingRange(range),
-    );
 
   const setGlobalRatingRange = async (range) =>
     setGlobalSetting(
@@ -26550,8 +26247,6 @@
     return excludedLeagueIdsCache;
   };
 
-  const peekExcludedLeagueIdsCache = () =>
-    excludedLeagueIdsCacheLoaded ? (excludedLeagueIdsCache ?? []) : null;
 
   const ensureExcludedLeagueIdsCache = async ({ force = false } = {}) => {
     if (!force && excludedLeagueIdsCacheLoaded) {
@@ -26618,8 +26313,6 @@
     return excludedNationIdsCache;
   };
 
-  const peekExcludedNationIdsCache = () =>
-    excludedNationIdsCacheLoaded ? (excludedNationIdsCache ?? []) : null;
 
   const ensureExcludedNationIdsCache = async ({ force = false } = {}) => {
     if (!force && excludedNationIdsCacheLoaded) {
@@ -26802,6 +26495,7 @@
         : Boolean(player?.isStorage);
     const filteredPlayers = source.filter((player) => {
       const id = player?.id ?? null;
+      if (id != null && required.has(String(id))) return true;
       if (id != null && excludedPlayerIdSet.has(String(id))) return false;
       const leagueId = normalizeLeagueId(player?.leagueId);
       if (leagueId != null && excludedLeagueIdSet.has(String(leagueId))) {
@@ -26811,7 +26505,6 @@
       if (nationId != null && excludedNationIdSet.has(String(nationId))) {
         return false;
       }
-      if (id != null && required.has(String(id))) return true;
       // Intentional precedence: evo hard-block runs before unassigned bypass.
       if (!useEvolutionPlayers && isEvolutionPlayer(player)) return false;
       const isTotwOrTots = isTotwOrTotsPlayer(player);
@@ -26821,7 +26514,12 @@
       );
       if (onlyStorage && !isUnassignedBypass && !isOnlyStorageEligible(player))
         return false;
-      if (excludeTradable && !isUnassignedBypass && Boolean(player?.isTradeable))
+      if (
+        excludeTradable &&
+        !isUnassignedBypass &&
+        !isPreviewConceptPlayer(player) &&
+        Boolean(player?.isTradeable)
+      )
         return false;
       if (excludeSpecial && Boolean(player?.isSpecial) && !isTotwOrTots)
         return false;
@@ -27235,8 +26933,11 @@
       isConcept: true,
       concept: true,
       isOwned: false,
-      isTradeable: false,
-      isUntradeable: true,
+      // A bought concept is a tradable transfer-market card; ownership
+      // requirements must judge it as such.
+      isTradeable: true,
+      isUntradeable: false,
+      tradable: true,
       isStorage: false,
       isUnassigned: false,
       source: "concept",
@@ -27279,7 +26980,7 @@
         ),
       ),
     );
-    const price = readNumeric(row?.price ?? row?.currentPrice);
+    const price = null; // Catalog values do not establish quote provenance or eligibility.
     const rarityName = row?.rarityName ?? row?.rarityGroupName ?? null;
     const isTots =
       rarityId === 11 ||
@@ -27338,24 +27039,18 @@
       isConcept: true,
       concept: true,
       isOwned: false,
-      isTradeable: false,
-      isUntradeable: true,
+      isTradeable: true,
+      isUntradeable: false,
+      tradable: true,
       isStorage: false,
       isUnassigned: false,
       source: "futgg-cheap-concept",
       marketPrice: price,
       price,
       priceLookupId: definitionId,
-      priceMeta:
-        price != null
-          ? {
-              eaId: String(definitionId),
-              price,
-              isExtinct: false,
-              cachedAt: Date.now(),
-              source: "futgg-players-sort",
-            }
-          : null,
+      solverMarketCost: null,
+      catalogReferencePrice: readNumeric(row?.price ?? row?.currentPrice),
+      priceMeta: null,
     };
   };
 
@@ -28665,64 +28360,23 @@
 
   const attachPriceMetaToConceptCandidates = async (candidates = []) => {
     const list = Array.isArray(candidates) ? candidates : [];
-    const ids = normalizePriceIdList(
-      list
-        .filter(
-          (player) =>
-            readNumeric(
-              player?.marketPrice ?? player?.price ?? player?.priceMeta?.price,
-            ) == null,
-        )
-        .map((player) => player?.definitionId ?? player?.conceptId),
-    );
-    if (ids.length) {
-      await requestPlayerPricesForIds(ids);
-    }
-    let priced = 0;
-    let missing = 0;
-    let extinct = 0;
+    const ids = normalizePriceIdList(list.map(player => player?.definitionId ?? player?.conceptId));
+    const context = getPriceActionContext();
+    const pricingResult = await requestPlayerPricesForIds(ids);
+    if (!isPriceActionContextCurrent(context)) throw new Error("EA persona changed during concept pricing");
+    let priced = 0, missing = 0, extinct = 0;
     for (const player of list) {
-      if (!player || typeof player !== "object") continue;
-      const priceLookupId = player?.definitionId ?? player?.conceptId ?? null;
-      const existingPrice = readNumeric(
-        player?.marketPrice ?? player?.price ?? player?.priceMeta?.price,
-      );
-      if (existingPrice != null) {
-        const nextMeta = {
-          ...(player?.priceMeta && typeof player.priceMeta === "object"
-            ? player.priceMeta
-            : {}),
-          eaId: String(priceLookupId ?? ""),
-          price: existingPrice,
-          isExtinct: false,
-          cachedAt: readNumeric(player?.priceMeta?.cachedAt) ?? Date.now(),
-        };
-        player.priceLookupId = priceLookupId;
-        player.priceMeta = nextMeta;
-        player.marketPrice = existingPrice;
-        player.price = existingPrice;
-        if (priceLookupId != null) {
-          playerPriceCache.set(String(priceLookupId), nextMeta);
-        }
-        priced += 1;
-        continue;
-      }
-      const priceMeta = getEffectivePlayerPriceMeta(priceLookupId);
-      player.priceLookupId = priceLookupId;
-      player.priceMeta = priceMeta;
-      const price = readNumeric(priceMeta?.price);
-      if (priceMeta?.isExtinct) {
-        player.isExtinct = true;
-        player.marketPrice = null;
-        extinct += 1;
-      } else if (price != null) {
-        player.marketPrice = price;
-        player.price = price;
-        priced += 1;
-      } else {
-        player.marketPrice = null;
-        missing += 1;
-      }
+      if (!player) continue;
+      const id = player.definitionId ?? player.conceptId;
+      const meta = pricingResult.prices?.[String(id)] ?? readCachedPlayerPrice(id);
+      player.priceLookupId = id; player.priceMeta = meta;
+      // Freeze one explicit cost for this solve. Never resurrect legacy scalars.
+      player.solverMarketCost = Date.now() < meta?.eligibleUntil ? meta.solverMarketCost : null;
+      player.marketPrice = player.solverMarketCost; player.price = player.solverMarketCost;
+      player.isExtinct = Boolean(meta?.isExtinct);
+      if (player.isExtinct) extinct += 1;
+      else if (player.solverMarketCost != null) priced += 1;
+      else missing += 1;
     }
     return { requested: ids.length, priced, missing, extinct };
   };
@@ -28746,7 +28400,7 @@
     marketPrice: readNumeric(player?.marketPrice),
     priceMissing: player?.marketPrice == null && !player?.isExtinct,
     isExtinct: Boolean(player?.isExtinct),
-    priceError: player?.priceMeta?.error ?? null,
+    priceError: player?.priceMeta?.refreshError ?? null,
   });
 
   const summarizeConceptPriceSelection = (candidates = []) => {
@@ -28778,16 +28432,104 @@
     return byKind;
   };
 
+  // Bounded concept pools must keep coverage: a global price cut can delete
+  // the only candidate that satisfies a requirement or can play a slot.
+  // Reserve the cheapest candidates for every requirement profile and slot
+  // position first, then fill the remaining budget in price order.
+  const CONCEPT_COVERAGE_RESERVE_MAX = 11;
+  const CONCEPT_POSITION_RESERVE = 2;
+  const toValueList = (value) =>
+    (Array.isArray(value) ? value : [value])
+      .map((entry) => readNumeric(entry))
+      .filter((entry) => entry != null);
+  const buildConceptCoverageProfiles = (requirementsNormalized = [], squadSlots = []) => {
+    const profiles = [];
+    const groups = new Map();
+    const leafPredicate = (rule) => {
+      const values = toValueList(rule?.value);
+      if (!values.length) return null;
+      switch (rule?.type) {
+        case "nation_id": return (p) => values.includes(readNumeric(p?.nationId));
+        case "league_id": return (p) => values.includes(readNumeric(p?.leagueId));
+        case "club_id": return (p) => values.includes(readNumeric(p?.teamId));
+        case "player_min_ovr": return (p) => (readNumeric(p?.rating) ?? 0) >= values[0];
+        case "player_exact_ovr": return (p) => readNumeric(p?.rating) === values[0];
+        case "player_max_ovr": return (p) => (readNumeric(p?.rating) ?? 0) <= values[0];
+        default: return null;
+      }
+    };
+    const reserveFor = (rule) => {
+      const count = readNumeric(rule?.count);
+      return Math.max(1, Math.min(CONCEPT_COVERAGE_RESERVE_MAX, count != null && count > 0 ? count : 1));
+    };
+    for (const rule of Array.isArray(requirementsNormalized) ? requirementsNormalized : []) {
+      if (!rule || rule.op === "max") continue;
+      const predicate = leafPredicate(rule);
+      if (!predicate) continue;
+      if (rule.groupId != null) {
+        if (!groups.has(rule.groupId)) groups.set(rule.groupId, { predicates: [], reserve: reserveFor(rule) });
+        groups.get(rule.groupId).predicates.push(predicate);
+        continue;
+      }
+      profiles.push({ predicate, reserve: reserveFor(rule) });
+    }
+    for (const group of groups.values()) {
+      profiles.push({
+        predicate: (p) => group.predicates.every((predicate) => predicate(p)),
+        reserve: group.reserve,
+      });
+    }
+    const positions = new Set(
+      (Array.isArray(squadSlots) ? squadSlots : [])
+        .map((slot) => slot?.positionName ?? null)
+        .filter(Boolean)
+        .map(String),
+    );
+    for (const position of positions) {
+      profiles.push({
+        predicate: (p) => {
+          const names = Array.isArray(p?.alternativePositionNames) && p.alternativePositionNames.length
+            ? p.alternativePositionNames
+            : [p?.preferredPositionName];
+          return names.some((name) => name != null && String(name) === position);
+        },
+        reserve: CONCEPT_POSITION_RESERVE,
+      });
+    }
+    return profiles;
+  };
+
+  const selectConceptCandidatesWithCoverage = (
+    sortedCandidates = [],
+    { limit = 240, requirementsNormalized = [], squadSlots = [] } = {},
+  ) => {
+    const list = Array.isArray(sortedCandidates) ? sortedCandidates : [];
+    if (list.length <= limit) return { selected: list.slice(), reserved: 0 };
+    const chosen = new Set();
+    for (const profile of buildConceptCoverageProfiles(requirementsNormalized, squadSlots)) {
+      let taken = 0;
+      for (let index = 0; index < list.length && taken < profile.reserve; index += 1) {
+        if (!profile.predicate(list[index])) continue;
+        chosen.add(index);
+        taken += 1;
+      }
+    }
+    const reserved = chosen.size;
+    for (let index = 0; index < list.length && chosen.size < Math.max(limit, reserved); index += 1) {
+      chosen.add(index);
+    }
+    return {
+      selected: Array.from(chosen).sort((a, b) => a - b).map((index) => list[index]),
+      reserved,
+    };
+  };
+
   const comparePricedConceptCandidates = (a, b) => {
     const extinctA = a?.isExtinct || a?.priceMeta?.isExtinct ? 1 : 0;
     const extinctB = b?.isExtinct || b?.priceMeta?.isExtinct ? 1 : 0;
     if (extinctA !== extinctB) return extinctA - extinctB;
-    const priceA = readNumeric(
-      a?.marketPrice ?? a?.price ?? a?.priceMeta?.price,
-    );
-    const priceB = readNumeric(
-      b?.marketPrice ?? b?.price ?? b?.priceMeta?.price,
-    );
+    const priceA = readNumeric(a?.solverMarketCost);
+    const priceB = readNumeric(b?.solverMarketCost);
     const missingA = priceA == null ? 1 : 0;
     const missingB = priceB == null ? 1 : 0;
     if (missingA !== missingB) return missingA - missingB;
@@ -28965,7 +28707,6 @@
       if (defKey) keptDefs.add(defKey);
       candidates.push(player);
     }
-    candidates.sort(comparePricedConceptCandidates);
     return {
       candidates,
       diagnostics: {
@@ -28982,8 +28723,8 @@
         rowCount: rows.length,
         kept: candidates.length,
         rejectedByReason,
-        priceSource: "futgg_players_sort",
-        cheapest: candidates.slice(0, 12).map(summarizeConceptPriceCandidate),
+        priceSource: "catalog-order-only",
+        candidateSample: candidates.slice(0, 12).map(summarizeConceptPriceCandidate),
         bridgeErrors: responses.flatMap(
           (entry) => entry.response?.errors ?? [],
         ),
@@ -29160,25 +28901,29 @@
       });
       futggFastDiagnostics.attempted = true;
       futggFastDiagnostics.futggCheap = futggCheap.diagnostics ?? null;
+      const fastCandidates = Array.isArray(futggCheap.candidates) ? futggCheap.candidates : [];
+      const fastPriceLookup = await attachPriceMetaToConceptCandidates(fastCandidates);
       const retryCandidateLimit = 240;
-      const retryCandidates = (Array.isArray(futggCheap.candidates)
-        ? futggCheap.candidates.slice().sort(comparePricedConceptCandidates)
-        : []
-      ).slice(0, retryCandidateLimit);
+      const fastSelection = selectConceptCandidatesWithCoverage(
+        fastCandidates.slice().sort(comparePricedConceptCandidates),
+        { limit: retryCandidateLimit, requirementsNormalized, squadSlots },
+      );
+      const retryCandidates = fastSelection.selected;
       futggFastDiagnostics.retryPoolSelection = {
         availableCandidates: Array.isArray(futggCheap.candidates)
           ? futggCheap.candidates.length
           : 0,
         selectedCandidates: retryCandidates.length,
+        coverageReserved: fastSelection.reserved,
         limit: retryCandidateLimit,
-        note: "futgg_priced_fast_path",
+        note: "estimated_cost_among_evaluated_candidates",
         byKind: summarizeConceptPriceSelection(futggCheap.candidates ?? []),
       };
       if (retryCandidates.length) {
         try {
           onStatus?.({
             phase: "concept_solve",
-            label: `Solving with priced FUT.GG concepts (${retryCandidates.length} candidates)...`,
+            label: `Solving with FUT.GG concepts (${fastPriceLookup.priced}/${fastCandidates.length} priced)...`,
           });
         } catch {}
         const diagnostics = {
@@ -29187,12 +28932,7 @@
           candidatesFetched: 0,
           candidatesKept: retryCandidates.length,
           futggCheap: futggCheap.diagnostics ?? null,
-          priceLookup: {
-            requested: 0,
-            priced: retryCandidates.length,
-            missing: 0,
-            extinct: 0,
-          },
+          priceLookup: fastPriceLookup,
           priceSelection: futggFastDiagnostics.retryPoolSelection,
           candidateSample: retryCandidates
             .slice(0, 12)
@@ -29268,10 +29008,16 @@
       await attachPriceMetaToConceptCandidates(candidates);
     candidates.sort(comparePricedConceptCandidates);
     const retryCandidateLimit = 240;
-    const retryCandidates = candidates.slice(0, retryCandidateLimit);
+    const expandedSelection = selectConceptCandidatesWithCoverage(candidates, {
+      limit: retryCandidateLimit,
+      requirementsNormalized,
+      squadSlots,
+    });
+    const retryCandidates = expandedSelection.selected;
     diagnostics.priceSelection = {
       availableCandidates: candidates.length,
       selectedCandidates: retryCandidates.length,
+      coverageReserved: expandedSelection.reserved,
       limit: retryCandidateLimit,
       note: "cheapest_after_price_sort",
       byKind: summarizeConceptPriceSelection(candidates),
@@ -31572,7 +31318,6 @@
         ensureSolveButton(this, challenge);
         const payload = toChallengePayload(challenge);
         currentChallenge = challenge ?? null;
-        currentSlotPlan = null;
         window.postMessage({ type: "EA_SBC_CHALLENGE_OPENED", payload }, "*");
 
         const challengeId = payload?.id ?? null;
@@ -31655,7 +31400,6 @@
               currentSbcDetailView = null;
               currentChallenge = null;
               lastOpenedChallengeId = null;
-              currentSlotPlan = null;
               clearPlayersSnapshotCache({
                 clearWarmLookup: true,
                 bumpRevision: true,
@@ -31991,19 +31735,6 @@
     return fallback instanceof HTMLElement ? fallback : null;
   };
 
-  const resolveTitleRootElement = (view) => {
-    if (!view) return null;
-    const title = view?.__title ?? null;
-    if (!title) return null;
-    try {
-      if (typeof title?.getRootElement === "function") {
-        const root = title.getRootElement();
-        if (root instanceof HTMLElement) return root;
-      }
-    } catch {}
-    const fallback = title?._root ?? title?.root ?? title?.element ?? null;
-    return fallback instanceof HTMLElement ? fallback : null;
-  };
 
   const getActiveTopbarNavRoot = () => {
     const roots = Array.from(
@@ -32653,7 +32384,7 @@
         criteria.offset = offset;
         if (services.Item.isFavoritePlayersEnabled()) criteria.isFavorite = false;
         const response = await sbcApiCall("points.eligiblePlayers", () =>
-          observableToPromise(services.Club.search(criteria)));
+          observableReadToPromise(services.Club.search(criteria)));
         if (!response?.success || !Array.isArray(response.data?.items)) {
           log("warn", "[EA Data] Points eligibility failed " + JSON.stringify({ source, criteria, status: response?.status, error: response?.error }));
           throw new Error(`EA ${source} eligible-player search failed (${response?.status ?? response?.error ?? "no response"}). Selection was not changed.`);
@@ -32676,10 +32407,65 @@
     }
     const { filteredPlayers } = filterPlayersBySolverPoolSettings(
       [...candidates.values()].map(entry => entry.player), settings);
-    return { candidates, players: filteredPlayers, truncated };
+    const costModel = await attachPointsSacrificeCosts(filteredPlayers);
+    if (currentPointsController !== controller) throw new Error("Points SBC closed. Selection was not changed.");
+    return { candidates, players: filteredPlayers, truncated, costModel };
   };
 
-  const applyPointsSelection = (model, candidates, result, expectedIds, expectedScore) => {
+  // Points selection value model. EA's sbsScore stays the points constraint;
+  // this only ranks which owned cards to give up. Coin values are used only
+  // when every candidate has an eligible reference, so coins are never mixed
+  // with the rating fallback. A tradable card's value is its sale opportunity
+  // after EA's 5% tax. An untradeable card can never be sold, so it is valued
+  // below that: at similar points and prices, untradeables are spent first and
+  // sellable cards are kept.
+  const POINTS_UNTRADEABLE_VALUE_FACTOR = 0.75;
+  const attachPointsSacrificeCosts = async (players = []) => {
+    const list = Array.isArray(players) ? players : [];
+    for (const player of list) player.cost = null;
+    if (!list.length) return { model: "rating", priced: 0, total: 0 };
+    const ids = normalizePriceIdList(list.map(player => player?.definitionId));
+    const context = getPriceActionContext();
+    let prices = {};
+    try {
+      prices = (await requestPlayerPricesForIds(ids))?.prices || {};
+    } catch (error) {
+      log("debug", "[EA Data] Points price lookup failed", error);
+    }
+    if (!isPriceActionContextCurrent(context)) throw new Error("EA persona changed while pricing. Selection was not changed.");
+    const values = list.map(player => {
+      const meta = prices[String(player?.definitionId)] ?? readCachedPlayerPrice(player?.definitionId);
+      const reference = Date.now() < (meta?.eligibleUntil ?? 0) ? readNumeric(meta?.solverMarketCost) : null;
+      if (reference == null || reference <= 0 || meta?.isExtinct) return null;
+      const tradable = typeof player?.tradable === "boolean" ? player.tradable : Boolean(player?.isTradeable);
+      return Math.floor(reference * (tradable ? 0.95 : POINTS_UNTRADEABLE_VALUE_FACTOR));
+    });
+    const priced = values.filter(value => value != null).length;
+    if (priced !== list.length) return { model: "rating", priced, total: list.length };
+    list.forEach((player, index) => { player.cost = values[index]; });
+    return { model: "market", priced, total: list.length };
+  };
+
+  // Protections can change between gathering and selection (favourites,
+  // other SBC squads, active squad). Native selectItem does not recheck them.
+  const isPointsItemProtected = (item, activeDefinitions = null) =>
+    Boolean(
+      item?.concept ||
+        item?.isFavorite ||
+        item?.isLimitedUse?.() ||
+        item?.isEnrolledInAcademy?.() ||
+        services.SBC.isItemInSquad(Number(item?.id)) ||
+        (activeDefinitions && activeDefinitions.has(String(item?.definitionId))),
+    );
+
+  const applyPointsSelection = (
+    model,
+    candidates,
+    result,
+    expectedIds,
+    expectedScore,
+    { activeDefinitions = null } = {},
+  ) => {
     const sameSelection = () => {
       const ids = model.getSelectedItemIds().map(String).sort();
       return JSON.stringify(ids) === JSON.stringify(expectedIds.slice().sort()) &&
@@ -32694,6 +32480,9 @@
     if (entries.some(entry => !entry || expectedIds.includes(String(entry.item.id))) ||
         entries.reduce((sum, entry) => sum + Number(entry.item.sbsScore), 0) !== result.selectedScore)
       throw new Error("EA item scores changed. Run Solve Points again.");
+    const nowProtected = entries.filter(entry => isPointsItemProtected(entry.item, activeDefinitions));
+    if (nowProtected.length)
+      throw new Error(`${nowProtected.length} chosen player(s) became protected (favourite, active squad or another SBC). Selection was not changed. Run Solve Points again.`);
     const added = [];
     try {
       for (const entry of entries) {
@@ -32768,17 +32557,26 @@
           players: pool.players, scoreRequirement: challenge.scoreRequirement,
           submittedScore, selectedScore,
           selectionLimit: model.getSelectionLimit() - selectedIds.length,
+          batchLimit: model.getSelectionLimit(),
         });
         if (!result?.ok) throw new Error(result?.error?.message ?? "Points solver failed.");
         if (currentPointsController !== controller || !root.isConnected ||
             challenge.submittedScore !== submittedScore)
           throw new Error("Points SBC changed while solving. Selection was not changed.");
-        applyPointsSelection(model, pool.candidates, result, selectedIds, selectedScore);
+        const activeDefinitions = new Set((await getActiveSquadPlayerIds()).map(String));
+        if (currentPointsController !== controller || !root.isConnected ||
+            challenge.submittedScore !== submittedScore)
+          throw new Error("Points SBC changed while solving. Selection was not changed.");
+        applyPointsSelection(model, pool.candidates, result, selectedIds, selectedScore,
+          { activeDefinitions });
         controller._refreshCurrentPage();
         status.textContent = `${result.selectedIds.length} players added, ${result.selectedScore} points. ` +
           (result.complete ? "Target reached. Review Selection to continue." :
             `${result.remainingAfterSelection} points still needed. Review this batch or adjust settings.`) +
-          (pool.truncated ? " Candidate search capped at 2,000 items per pile." : "");
+          (pool.truncated ? " Candidate search capped at 2,000 items per pile." : "") +
+          (pool.costModel?.model === "market"
+            ? " Chosen by lowest market value."
+            : ` Chosen by rating (${pool.costModel?.priced ?? 0}/${pool.costModel?.total ?? 0} priced).`);
         actions.dataset.result = JSON.stringify({ ...result, totalSelectedScore: model.getSelectedScore(), totalSelectedCount: model.getSelectedCount(), candidates: pool.players.length, poolTruncated: pool.truncated });
         log("info", "[EA Data] Points selection " + actions.dataset.result);
       } catch (error) {
@@ -32798,7 +32596,6 @@
       currentPointsController = this;
       currentChallenge = this.getViewModel()?.getChallenge() ?? null;
       currentSbcSet = this.getViewModel()?.getSet() ?? null;
-      currentSlotPlan = null;
       mountPointsSolver(this);
       return result;
     };
@@ -33083,6 +32880,13 @@
       teamId: item.teamId,
       playStyle: item.playStyle,
       owners: item.owners,
+      tradable:
+        typeof item.tradable === "boolean"
+          ? item.tradable
+          : typeof item.isTradeable === "function"
+            ? Boolean(item.isTradeable())
+            : Boolean(item.isTradeable),
+      groups: Array.isArray(item.groups) ? item.groups.slice() : [],
       upgrades: item.upgrades,
       isEnrolledInAcademy: item.isEnrolledInAcademy?.(),
       rarityId,
@@ -33198,6 +33002,13 @@
       priceBridgeRequests.delete(requestId);
       if (data.ok) pending.resolve(data.data);
       else pending.reject(data.error);
+      return;
+    }
+    if (type === PURCHASE_BRIDGE_RESPONSE && requestId && source === SOLVER_BRIDGE_SOURCE) {
+      const pending = purchaseBridgeRequests.get(requestId);
+      if (!pending) return;
+      purchaseBridgeRequests.delete(requestId);
+      if (data.ok) pending.resolve(data.data); else pending.reject(data.error);
       return;
     }
     if (type === FUTGG_PLAYERS_BRIDGE_RESPONSE && requestId) {
@@ -33352,6 +33163,11 @@
   };
 
   window.eaData = {
+    getConceptBuyerDiagnostics: () => conceptBuyerState.rows.map(row => ({
+      definitionId: row.definitionId, status: row.status, maximum: row.maxBuyPrice,
+      ...(row.acquisition ? JSON.parse(JSON.stringify(row.acquisition)) : {}),
+    })),
+    getPlayerPriceReferences: (ids = []) => requestPlayerPricesForIds(ids),
     openSequenceSolver: () => openSequenceSolveOverlay(),
     openSequencePlanner: () => openSequenceSolveOverlay(),
     openWhatsNew: () => openWhatsNewOverlay({ source: "manual" }),

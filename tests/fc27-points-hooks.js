@@ -10,6 +10,11 @@ const load = (name, globals) => {
   vm.runInContext(`${source.slice(start, end)}\nthis.fn = ${name};`, context);
   return context.fn;
 };
+const loadApply = (reserved = new Set()) => {
+  const services = { SBC: { isItemInSquad: id => reserved.has(id) } };
+  const isPointsItemProtected = load('isPointsItemProtected', { services });
+  return load('applyPointsSelection', { isPointsItemProtected });
+};
 const makeModel = () => {
   const selected = new Set([1]);
   return {
@@ -20,7 +25,7 @@ const makeModel = () => {
   };
 };
 test('points selection registers native scores and retains the existing selection', () => {
-  const apply = load('applyPointsSelection', {});
+  const apply = loadApply();
   const model = makeModel();
   const candidates = new Map([['2', { item: { id: 2, sbsScore: 35 }, tab: 'storage' }]]);
   apply(model, candidates, { selectedIds: ['2'], selectedScore: 35 }, ['1'], 20);
@@ -30,7 +35,7 @@ test('points selection registers native scores and retains the existing selectio
   assert.equal(model._itemEntityMap.get(2).id, 2);
 });
 test('changed selection, duplicate IDs and invalid scores do not alter native selection', () => {
-  const apply = load('applyPointsSelection', {});
+  const apply = loadApply();
   const candidates = new Map([['2', { item: { id: 2, sbsScore: 35 }, tab: 1 }]]);
   for (const [result, expected, score] of [
     [{ selectedIds: ['2'], selectedScore: 35 }, [], 0],
@@ -42,8 +47,22 @@ test('changed selection, duplicate IDs and invalid scores do not alter native se
     assert.deepEqual(model.getSelectedItemIds(), [1]);
   }
 });
+test('players that became protected after gathering are never selected', () => {
+  for (const [item, reserved, active] of [
+    [{ id: 2, sbsScore: 35, isFavorite: true }, new Set(), null],
+    [{ id: 2, sbsScore: 35 }, new Set([2]), null],
+    [{ id: 2, sbsScore: 35, definitionId: 500 }, new Set(), new Set(['500'])],
+  ]) {
+    const apply = loadApply(reserved);
+    const model = makeModel();
+    const candidates = new Map([['2', { item, tab: 0 }]]);
+    assert.throws(() => apply(model, candidates, { selectedIds: ['2'], selectedScore: 35 }, ['1'], 20,
+      { activeDefinitions: active }), /became protected/);
+    assert.deepEqual(model.getSelectedItemIds(), [1]);
+  }
+});
 test('native selection failure rolls back only the newly added players', () => {
-  const apply = load('applyPointsSelection', {});
+  const apply = loadApply();
   const model = makeModel();
   const select = model.selectItem;
   model.selectItem = item => item.id !== 3 && select(item);
@@ -63,6 +82,8 @@ test('points candidate search uses challenge eligibility for club and storage an
       { id: 1, sbsScore: 20 }, { id: 2, definitionId: 900, sbsScore: 20 }, { id: 3, sbsScore: 35 },
     ] } }; } }, SBC: { isItemInSquad: () => false } },
     sbcApiCall: async (_, fn) => fn(), observableToPromise: async value => value,
+    observableReadToPromise: async value => value,
+    attachPointsSacrificeCosts: async () => ({ model: 'rating', priced: 0, total: 0 }),
     toPlainPlayer: (item, { source }) => ({ ...item, isStorage: source === 'storage' }),
     filterPlayersBySolverPoolSettings: players => ({ filteredPlayers: players }), delayMs: async () => {},
   };
@@ -85,4 +106,26 @@ test('manual selection changes clear the previous target-reached status', () => 
   load('syncPointsSelectionStatus', {})(controller);
   assert.equal(actions.dataset.result, undefined);
   assert.equal(status.textContent, 'Selection changed. Run Solve Points to update it.');
+});
+test('points costs use coins only when every candidate has an eligible reference', async () => {
+  const now = Date.now() + 60000;
+  const make = prices => load('attachPointsSacrificeCosts', {
+    Date, log() {}, POINTS_UNTRADEABLE_VALUE_FACTOR: 0.75, getPriceActionContext: () => ({}), isPriceActionContextCurrent: () => true,
+    normalizePriceIdList: ids => ids.map(String), readNumeric: value => (Number.isFinite(Number(value)) ? Number(value) : null),
+    readCachedPlayerPrice: () => null,
+    requestPlayerPricesForIds: async () => ({ prices }),
+  });
+  const players = () => [{ definitionId: 1, isTradeable: true }, { definitionId: 2, isTradeable: false }];
+  const full = players();
+  const model = await make({ 1: { eligibleUntil: now, solverMarketCost: 1000 }, 2: { eligibleUntil: now, solverMarketCost: 800 } })(full);
+  assert.equal(model.model, 'market');
+  assert.deepEqual(full.map(p => p.cost), [950, 600]);
+  // At the same price, an untradeable is cheaper to give up than a sellable card.
+  const same = [{ definitionId: 1, tradable: true }, { definitionId: 2, tradable: false }];
+  await make({ 1: { eligibleUntil: now, solverMarketCost: 950 }, 2: { eligibleUntil: now, solverMarketCost: 950 } })(same);
+  assert.ok(same[1].cost < same[0].cost);
+  const partial = players();
+  const fallback = await make({ 1: { eligibleUntil: now, solverMarketCost: 1000 } })(partial);
+  assert.equal(fallback.model, 'rating');
+  assert.deepEqual(partial.map(p => p.cost), [null, null]);
 });

@@ -110,10 +110,31 @@ export const computeBestChemistryAssignment = (players, slots) => {
     return slotPos == null ? null : String(slotPos);
   });
 
+  // Locked slots keep their actual item: that item may only use its slot and
+  // no other player may take it. Apply preserves locks, so validating any
+  // other arrangement would describe a squad that cannot be produced.
+  const forcedSlotByPlayer = new Map();
+  const lockedSlots = new Set();
+  const lockViolations = [];
+  for (let slotIndex = 0; slotIndex < n; slotIndex += 1) {
+    const lockedId = workingSlots[slotIndex]?.lockedItemId;
+    if (lockedId == null) continue;
+    lockedSlots.add(slotIndex);
+    const playerIndex = workingPlayers.findIndex(
+      (player) => player?.id != null && String(player.id) === String(lockedId),
+    );
+    if (playerIndex < 0) lockViolations.push(String(lockedId));
+    else forcedSlotByPlayer.set(playerIndex, slotIndex);
+  }
+
   // Build edges: player -> slots they can play.
   const edges = new Array(n).fill(null).map(() => []);
   for (let playerIndex = 0; playerIndex < n; playerIndex += 1) {
+    const forcedSlot = forcedSlotByPlayer.get(playerIndex);
     for (let slotIndex = 0; slotIndex < n; slotIndex += 1) {
+      if (forcedSlot != null ? slotIndex !== forcedSlot : lockedSlots.has(slotIndex)) {
+        continue;
+      }
       const slotPosName = slotPosNames[slotIndex];
       if (!slotPosName) continue;
       if (positionSets[playerIndex]?.has(slotPosName)) {
@@ -206,6 +227,12 @@ export const computeBestChemistryAssignment = (players, slots) => {
     usedPlayers.add(playerIndex);
   }
 
+  // Off-position locked players still occupy their own slot.
+  for (const [playerIndex, slotIndex] of forcedSlotByPlayer) {
+    if (usedPlayers.has(playerIndex)) continue;
+    slotToPlayerIndex[slotIndex] = playerIndex;
+    usedPlayers.add(playerIndex);
+  }
   const remainingPlayers = [];
   for (let playerIndex = 0; playerIndex < n; playerIndex += 1) {
     if (!usedPlayers.has(playerIndex)) remainingPlayers.push(playerIndex);
@@ -255,12 +282,34 @@ export const computeBestChemistryAssignment = (players, slots) => {
     onPosition,
     // The best-case chem each player can contribute in the chosen assignment (0 if off-position).
     potentialByPlayer: chemEval.perPlayerChem,
+    lockViolation: lockViolations.length ? lockViolations : null,
   };
 };
 
-export const normalizeSlotsForChemistry = (squadSlots, requiredPlayers = null) => {
+const readLockedItemId = (slot, preserveOccupiedSlots) => {
+  const mandatory =
+    (preserveOccupiedSlots && slot?.isValid === true) ||
+    slot?.isBrick === true ||
+    slot?.isLocked === true ||
+    slot?.isEditable === false;
+  if (!mandatory) return null;
+  const item = slot?.item;
+  if (!item || typeof item !== "object") return null;
+  const concept =
+    typeof item.isConcept === "function" ? item.isConcept() : Boolean(item.concept);
+  if (concept || item.id == null) return null;
+  const id = String(item.id);
+  return id && id !== "0" ? id : null;
+};
+
+export const normalizeSlotsForChemistry = (
+  squadSlots,
+  requiredPlayers = null,
+  options = {},
+) => {
   const list = Array.isArray(squadSlots) ? squadSlots : [];
   const required = toNumber(requiredPlayers);
+  const preserveOccupiedSlots = options?.preserveOccupiedSlots === true;
   const filtered = list
     .map((slot, index) => {
       if (!slot || typeof slot !== "object") return null;
@@ -269,6 +318,7 @@ export const normalizeSlotsForChemistry = (squadSlots, requiredPlayers = null) =
       return {
         slotIndex: slotIndex == null ? index : slotIndex,
         positionName: positionName == null ? null : String(positionName),
+        lockedItemId: readLockedItemId(slot, preserveOccupiedSlots),
       };
     })
     .filter((slot) => slot && slot.positionName);

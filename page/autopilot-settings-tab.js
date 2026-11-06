@@ -52,7 +52,7 @@
     const $ = selector => root.querySelector(selector);
     const all = selector => [...root.querySelectorAll(selector)];
     const dirty = () => comparable(saved) !== comparable(state.draft);
-    const fieldKeys = [...api.fields.map(f=>f.key),'ratingRange','allowedCardBuckets',...Object.values(paths)];
+    const fieldKeys = [...api.fields.map(f=>f.key),'ratingRange','allowedCardBuckets','conceptPriceAllowancePercent',...Object.values(paths)];
     const changeCount = () => fieldKeys.filter(k=>JSON.stringify(saved[k])!==JSON.stringify(state.draft[k])).length;
     const countExcluded = () => Object.values(paths).reduce((sum,path)=>sum+state.draft[path].length,0);
     const controls = window.AutopilotSettingsControls({state,spec,escape,icon});
@@ -95,6 +95,12 @@
       const scroll = $('.page-scroll')?.scrollTop||0;
       const panel=state.section==='pool'?`<section class="unified-panel"><div class="rating-zone">${controls.rating()}</div><section class="preference-zone"><h2>Available players</h2>${toggles(groups.pool)}</section></section>`:state.section==='cards'?`<section class="unified-panel"><div class="card-zone">${controls.buckets()}</div><section class="preference-zone"><h2>Special cards</h2>${toggles(groups.cards)}</section></section>`:`<section class="unified-panel exclusion-zone">${exclusions()}</section>`;
       root.innerHTML=`<div class="workspace selected-workspace"><div class="page-scroll"><div class="workspace-head"><div class="head-frame"><div class="head-top"><h1 class="workspace-title"><span>Global settings<span class="heading-period" aria-hidden="true">.</span></span><span class="workspace-subtitle">Choose which players Autopilot can use.</span></h1><button class="version-label" data-action="changelog" aria-label="Changelog, version ${escape(api.version)}" title="Open changelog">${icon('sbc')}<span>v${escape(api.version)}</span>${icon('arrow','version-arrow')}</button></div><div class="head-bar"><nav class="workspace-tabs" role="tablist" aria-label="Settings categories">${[['pool','Player pool'],['cards','Card types'],['exclusions','Exclusions']].map(([key,label])=>`<button role="tab" id="tab-${key}" tabindex="${state.section===key?0:-1}" aria-selected="${state.section===key}" aria-controls="settings-page" data-section="${key}">${label}${key==='exclusions'?`<span class="nav-count">${countExcluded()}</span>`:''}</button>`).join('')}</nav></div><p class="pending-note">${pending?'Settings changed elsewhere. Save to keep your edits, or discard to load the latest.':''}</p></div></div><div class="content-frame"><div id="settings-page" role="tabpanel" aria-labelledby="tab-${state.section}" class="tab-page">${panel}</div><p class="ui-notice" role="status">${escape(notice)}</p><footer class="project-footer"><div class="project-footer-frame"><div class="project-identity"><span class="project-mark">${icon('pilot')}</span><span><strong>AutopilotSBC</strong><small>FC27 SBC Solver \u00b7 v${escape(api.version)}</small></span></div><nav class="project-links" aria-label="Project links"><a class="footer-link" href="https://github.com/just-a-weird-guy/AutoPilot-SBC" target="_blank" rel="noopener noreferrer">${icon('code')}<span>Source code</span></a><a class="footer-link support" href="https://ko-fi.com/P5P5YOUU7" target="_blank" rel="noopener noreferrer">${icon('heart')}<span>Support my work</span></a></nav></div></footer></div></div><footer class="savebar"><div class="selected-save-frame"><div class="save-state" data-save-state aria-live="polite"></div><div class="save-actions"><div class="save-utility">${button('Reset','reset','quiet reset-action')}</div>${button('Discard changes','undo','quiet')}${button('Save Global','save','primary')}</div></div></footer></div>`;
+      const cardPanel=$('.card-zone')?.parentElement;
+      if(cardPanel){
+        const buyer=document.createElement('section');buyer.className='preference-zone';
+        buyer.innerHTML=`<h2>Concept buying</h2><label class="setting-row"><span class="setting-copy"><span class="setting-name">Price allowance</span><span class="setting-summary">Buy at or below the displayed reference plus this percentage. Manual maxima take precedence. Use 0 for no extra allowance.</span></span><input type="number" min="0" max="100" step="1" value="${state.draft.conceptPriceAllowancePercent??10}" data-concept-global-allowance aria-label="Global concept price allowance percent" style="width:76px"></label>`;
+        cardPanel.append(buyer);
+      }
       $('.page-scroll').scrollTop=scroll;
       update();
     }
@@ -122,7 +128,7 @@
       all('[data-action="save"],[data-action="undo"]').forEach(b=>b.disabled=busy||loading||(!dirty()&&!pending));
       all('[data-action="clear-exclusions"],[data-remove]').forEach(b=>b.disabled=busy||loading||(!b.dataset.remove&&!state.draft[paths[state.exclusionType]].length));
       $('[data-action="reset"]').disabled=busy||loading;
-      all('[data-key],[data-rating-preset],[data-rating-handle],[data-exclusion]').forEach(input=>input.disabled=busy||loading);
+      all('[data-key],[data-rating-preset],[data-rating-handle],[data-exclusion],[data-concept-global-allowance]').forEach(input=>input.disabled=busy||loading);
       const count=$('.nav-count');if(count)count.textContent=countExcluded();
       all('[data-exclusion-tab]').forEach(b=>b.querySelector('span').textContent=state.draft[paths[b.dataset.exclusionTab]].length);
     }
@@ -195,6 +201,7 @@
     });
     on(root,'change',event=>{
       const input=event.target;if(busy||loading)return;
+      if(input.hasAttribute('data-concept-global-allowance'))state.draft.conceptPriceAllowancePercent=Number.isFinite(input.valueAsNumber)?Math.max(0,Math.min(100,Math.round(input.valueAsNumber))):10;
       if(input.dataset.key)state.draft[input.dataset.key]=input.checked;
       if(input.dataset.quality){const keys=new Set(state.draft.allowedCardBuckets);qualityKeys(input.dataset.quality).forEach(k=>input.checked?keys.add(k):keys.delete(k));if(!keys.size){input.checked=true;return;}state.draft.allowedCardBuckets=[...keys];}
       if(input.dataset.exclusion){const values=new Set(state.draft[paths[input.dataset.type]].map(String));input.checked?values.add(input.dataset.exclusion):values.delete(input.dataset.exclusion);state.draft[paths[input.dataset.type]]=[...values];refreshRows();const match=all('[data-exclusion]').find(i=>i.dataset.exclusion===input.dataset.exclusion);match?.focus({preventScroll:true});}

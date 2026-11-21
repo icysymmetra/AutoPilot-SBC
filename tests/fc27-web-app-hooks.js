@@ -99,6 +99,7 @@ test('FC27 unassigned fetching works without the removed getUnassignedItems meth
   ], {
     services: { Item: service },
     observableToPromise: async value => value,
+    observableReadToPromise: async value => value,
     sbcApiCall: async (_, fn) => fn(),
   });
   const result = await context.getUnassignedItems();

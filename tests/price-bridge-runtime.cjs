@@ -16,13 +16,13 @@ function load(names, globals) {
 }
 function page(extra = {}) {
   const persona = { id: 'console-a', isPC: false };
-  const context = load(['readNumeric', 'normalizePriceIdList', 'getPricePlatform', 'getPriceActionContext',
+  const context = load(['readNumeric', 'normalizePriceIdList', 'getPricePlatform', 'readUtasSessionFingerprint', 'getPriceActionContext',
     'isPriceActionContextCurrent', 'readCachedPlayerPrice', 'isPlayerPriceLoading',
     'getEffectivePlayerPriceMeta', 'attachPricesToPreviewRows', 'summarizePreviewRowPrices',
     'requestPlayerPricesForIds', 'fetchPricesForPreviewRows'], {
     services: { User: { getUser: () => ({ id: 'account', getSelectedPersona: () => persona }) } },
     playerPriceCache: new Map(), playerPriceInFlightPromises: new Map(),
-    priceActionPersona: null, priceActionKey: null, priceActionEpoch: 0,
+    priceActionPersona: null, priceActionKey: null, priceActionEpoch: 0, priceActionSession: null,
     PRICE_BRIDGE_BATCH_SIZE: 1000, PRICE_BRIDGE_TIMEOUT_MS: 25000,
     registerPriceSurface() {}, ...extra,
   });

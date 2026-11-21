@@ -57,7 +57,7 @@ async function buyer(overrides = {}) {
   const context = load([
     'readNumeric', 'formatCoins', 'getAuctionBuyNowPrice', 'floorConceptBuyPrice', 'normalizeConceptAllowance',
     'getConceptAuctionId', 'getConceptBuyerGroups', 'isConceptMarketFatalError',
-    'getPricePlatform', 'getPriceActionContext', 'isPriceActionContextCurrent',
+    'getPricePlatform', 'readUtasSessionFingerprint', 'getPriceActionContext', 'isPriceActionContextCurrent',
     'isConceptBuyerTokenCurrent', 'stopConceptBuyerOperation', 'waitConceptMarketTurn', 'observeConceptMarketRequest',
     'isPlainObject', 'unwrapObservablePayload', 'resolveItemPileEnum', 'isConceptBuyerTerminalStatus',
     'createConceptDiscoveryPlan', 'discoverConceptGroupPrice', 'applyConceptDiscovery',
@@ -67,6 +67,7 @@ async function buyer(overrides = {}) {
     'applyConceptAllowance', 'hydrateConceptBuyerPrices',
   ], {
     ...constants, services, conceptBuyerState: state, priceActionPersona: null, priceActionKey: null, priceActionEpoch: 0,
+    priceActionSession: null, markInventoryUncertain() {},
     window: { ItemPile: { CLUB: 7 }, UTSearchCriteriaDTO: class {} },
     callPurchaseReceiptBridge: request => journal.request(request),
     updateConceptBuyerSummary() {}, renderConceptBuyerRows() {}, clearPlayersSnapshotCache() {},
@@ -433,8 +434,15 @@ test('native submission observation preserves the EA observable and completes on
   const completed=[];let callback,invocations=0;
   const response={observe(owner,cb){callback=cb}};
   const service={submitChallenge(challenge){assert.equal(this,service);invocations++;return response}};
-  const c=load(['getConceptPurchaseOwnerId','hookConceptPurchaseSubmission'],{
-    services:{SBC:service},getPriceActionContext:()=>({key:'original-persona'}),
+  const c=load(['getConceptPurchaseOwnerId','readSbcOutcomeMessage','readSbcOutcomeViolations','classifySbcOutcome',
+    'submissionStates','consumedSubmissionIds','getSubmissionKey','readChallengeProgress','SUBMISSION_GUARD_MESSAGES',
+    'refusedSubmissionObservable','normalizeNativeSubmitResult','recordCommittedSubmission','settleSubmissionRecord',
+    'readNativeSubmissionIds','pendingSquadSaves','hookedSbcServices','saveFence','isSparsePointsAcknowledgement','enterNativeSubmission','hookConceptPurchaseSubmission'],{
+    readNumeric:value=>(value==null||!Number.isFinite(Number(value))?null:Number(value)),
+    parseStatusNumber:value=>(Number.isFinite(Number(value))?Number(value):null),
+    markInventoryUncertain(){},evictConfirmedEaItems(){},INVENTORY_SOURCES:[],MUTATION_UNRESOLVED_AFTER_MS:30000,
+    readSubmittedFieldItems:()=>[],window:{},
+    services:{SBC:service},getPriceActionContext:()=>({key:'original-persona'}),isPriceActionContextCurrent:()=>true,
     callPurchaseReceiptBridge:async request=>completed.push(request),log(){},
   });
   assert.equal(c.hookConceptPurchaseSubmission(),true);
@@ -483,7 +491,9 @@ test('production submission guard prevents calling EA with a concept squad', asy
   assert.equal(submissions, 0);
 });
 
-const SUBMIT_GATE = ['readSquadItemsForSubmit', 'readSubmittedFieldItems', 'removeSubmittedEaItems',
+const SUBMIT_GATE = ['readSquadItemsForSubmit', 'readSubmittedFieldItems', 'readSbcOutcomeMessage',
+  'readSbcOutcomeViolations', 'classifySbcOutcome', 'SUBMISSION_GUARD_CODES', 'SUBMISSION_GUARD_MESSAGES',
+  'runGuardedSubmission',
   'toIdentityItem', 'compareAppliedIdentity',
   'verifiedApplyByChallenge', 'verifySubmittableChallenge', 'submitSbcChallenge'];
 function submitGateGlobals(overrides = {}) {
@@ -492,7 +502,13 @@ function submitGateGlobals(overrides = {}) {
     ensureSbcSetById: async () => ({ id: 1 }),
     experimentToArray: value => (Array.isArray(value) ? value : []),
     sbcApiCall: async (_, call) => call(), observableToPromise: async value => value,
-    SBC_AUTOMATION_SUBMIT_MIN_GAP_MS: 0, log() {},
+    observableMutationToPromise: async value => value, observableReadToPromise: async value => value,
+    readNumeric: value => (value == null || !Number.isFinite(Number(value)) ? null : Number(value)),
+    parseStatusNumber: value => (value == null || !Number.isFinite(Number(value)) ? null : Number(value)),
+    isRetryableSbcStatus: status => [429, 500, 502, 503, 504].includes(status),
+    evictConfirmedEaItems() {}, markInventoryUncertain() {}, INVENTORY_SOURCES: [],
+    hookConceptPurchaseSubmission() {},
+    SBC_AUTOMATION_MIN_GAP_MS: 0, SBC_AUTOMATION_SUBMIT_MIN_GAP_MS: 0, log() {},
     getPriceActionContext: () => ({ key: 'account:persona:console' }),
     isPriceActionContextCurrent: () => true,
     callPurchaseReceiptBridge: async () => {}, getConceptPurchaseOwnerId: () => null,
@@ -684,6 +700,7 @@ test('failed EA pile moves stop squad apply instead of reporting moved items', a
     resolveItemPileEnum: () => ({ CLUB: 7, STORAGE: 10 }),
     services: { Item: { move: () => ({ success: false, error: 461 }) } },
     observableToPromise: async value => value, delay: async () => {},
+    markInventoryUncertain() {}, classifySbcOutcome: () => 'rejected', readSbcOutcomeMessage: () => '',
   });
   await assert.rejects(context.moveItemsToClub([{ id: 1001, pile: 10 }]), /461/);
 });
@@ -692,7 +709,8 @@ test('successful pile moves leave club items untouched and move eligible piles o
   const calls = [];
   const context = load(['moveItemsToClub'], {
     resolveItemPileEnum: () => ({ CLUB: 7, STORAGE: 10, UNASSIGNED: 8 }),
-    services: { Item: { move: (items, pile) => { calls.push({ items, pile }); return { success: true }; } } },
+    services: { Item: { move: (items, pile) => { calls.push({ items, pile });
+      return { success: true, data: { itemIds: items.map(item => item.id) } }; } } },
     observableToPromise: async value => value, delay: async () => {},
   });
   assert.equal(await context.moveItemsToClub([{ id: 1, pile: 7 }]), 0);

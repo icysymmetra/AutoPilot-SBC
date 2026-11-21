@@ -598,12 +598,148 @@
             data: unwrapObservablePayload({ data, response }),
             raw: { data: data ?? null, response: response ?? null },
             error: error?.code,
+            errorMessage: error?.message ?? null,
             status,
             success,
           });
         },
       );
     });
+
+  // Mutations must never report a timeout as a failure: the request may have
+  // been committed. After the deadline the result is `unresolved`, and the
+  // caller has to reconcile authoritative state before acting again.
+  const MUTATION_UNRESOLVED_AFTER_MS = 30000;
+  const observableMutationToPromise = (
+    observable,
+    timeoutMs = MUTATION_UNRESOLVED_AFTER_MS,
+  ) =>
+    new Promise((resolve) => {
+      const owner = {};
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve({ data: null, raw: null, error: "UNRESOLVED", status: null,
+          success: false, unresolved: true });
+      }, Math.max(1000, Number(timeoutMs) || MUTATION_UNRESOLVED_AFTER_MS));
+      observable.observe(
+        owner,
+        (observer, { data, error, response, status, success }) => {
+          try { observer.unobserve(owner); } catch {}
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({
+            data: unwrapObservablePayload({ data, response }),
+            raw: { data: data ?? null, response: response ?? null },
+            error: error?.code,
+            errorMessage: error?.message ?? null,
+            status,
+            success,
+          });
+        },
+      );
+    });
+
+  // Classify an EA save/submit/move result. Only `ok` proves success; only
+  // the definitive kinds (ownership, conflict, chemistry, throttled,
+  // rejected) prove the server refused the request. `unresolved` means the
+  // outcome is unknown and must never be retried blindly.
+  const readSbcOutcomeMessage = (res) =>
+    String(
+      res?.errorMessage ??
+        res?.validation?.message ??
+        res?.data?.message ??
+        res?.raw?.response?.message ??
+        res?.raw?.data?.message ??
+        "",
+    ).trim();
+
+  const readSbcOutcomeViolations = (res) => {
+    const list =
+      res?.data?.itemViolations ??
+      res?.raw?.data?.itemViolations ??
+      res?.raw?.response?.itemViolations ??
+      null;
+    return Array.isArray(list) ? list : [];
+  };
+
+  const classifySbcOutcome = (res) => {
+    if (res?.success === true) return "ok";
+    if (res?.unresolved || res?.timedOut) return "unresolved";
+    // Number(null) is 0, so only an explicit status counts.
+    const rawStatus = res?.status;
+    const status = rawStatus == null || rawStatus === "" ? null : parseStatusNumber(rawStatus);
+    const errorText = String(res?.error ?? "").trim();
+    const errorNum = errorText ? parseStatusNumber(errorText) : null;
+    const message = readSbcOutcomeMessage(res);
+    // Ambiguous transport outcomes first: a 5xx, no response, or a 2xx EA did
+    // not accept may have committed, whatever code or text comes with them.
+    if (status === 0) return "unresolved"; // no response reached the browser
+    if (status != null && status >= 500 && status < 600) return "unresolved";
+    if (status != null && status >= 200 && status < 300) return "unresolved";
+    if (status == null && errorNum != null && errorNum >= 500 && errorNum < 600) return "unresolved";
+    const chemistryCode = window?.UtasErrorCode?.CHEMISTRY_VERSION_MISMATCH;
+    if (
+      status === 446 ||
+      errorNum === 446 ||
+      (chemistryCode != null && (res?.error === chemistryCode || errorNum === Number(chemistryCode))) ||
+      /CHEMISTRY_VERSION_MISMATCH/i.test(errorText)
+    ) {
+      return "chemistry";
+    }
+    if (status === 409 || errorNum === 409 || readSbcOutcomeViolations(res).length) {
+      return "conflict";
+    }
+    // 429/475 are refusals before processing. 5xx are not: the server may
+    // have committed before failing, so they fall through to unresolved.
+    if (
+      status === 429 || errorNum === 429 || status === 475 || errorNum === 475 ||
+      /rate|limit|thrott|busy|tempor/i.test(errorText)
+    ) {
+      return "throttled";
+    }
+    if (
+      errorText === "EA_APPLY_IDS_MISSING" ||
+      /missing from club\/storage|not owned|no longer own|item(s)? (was |were )?not found/i.test(message)
+    ) {
+      return "ownership";
+    }
+    if (status == null && !errorText) {
+      return "unresolved";
+    }
+    return "rejected";
+  };
+
+  const createSbcOutcomeError = (phase, res, label = phase) => {
+    const kind = classifySbcOutcome(res);
+    const message = readSbcOutcomeMessage(res);
+    const status = res?.status ?? null;
+    const detail = message || `status ${status ?? "?"}, error ${res?.error ?? "?"}`;
+    const error = new Error(
+      kind === "ownership"
+        ? `Cannot apply squad: ${label} rejected because a player is missing from club/storage (${detail}).`
+        : kind === "unresolved"
+          ? `${label} outcome is unknown (${detail}). Check the challenge before trying again.`
+          : `${label} failed (${kind}: ${detail}).`,
+    );
+    // Ownership rejections reuse the existing missing-inventory code so every
+    // caller's bounded refresh-and-re-solve recovery handles them.
+    error.code =
+      kind === "ownership"
+        ? "EA_APPLY_IDS_MISSING"
+        : `EA_${String(phase).toUpperCase()}_${kind.toUpperCase()}`;
+    error.outcome = {
+      phase,
+      kind,
+      status,
+      code: res?.error ?? null,
+      message: message || null,
+      violations: readSbcOutcomeViolations(res),
+    };
+    return error;
+  };
 
   // Read-only requests get a deadline so a non-emitting observable cannot
   // hold the shared SBC queue. A timed-out read is reported as a failure; a
@@ -661,6 +797,50 @@
         try { window.repositories?.Item?.setDirty?.(pile); } catch {}
       }
     }
+  };
+
+  // Inventory freshness. EA's club search is only trustworthy through its
+  // cache once a full non-cacheable crawl completed in the current account,
+  // persona and session (`clubCompleteContext`). Sources whose state became
+  // unknown (an unresolved purchase/submit/move) are `uncertain` and get a
+  // hard read next time.
+  const INVENTORY_SOURCES = Object.freeze(["club", "storage", "unassigned", "transfer"]);
+  const inventoryFreshness = { clubCompleteContext: null, completeContext: {}, uncertain: new Set(), generation: {}, taint: {} };
+  const getInventoryContextKey = () => {
+    const context = getPriceActionContext();
+    return `${context.key}:${context.epoch}`;
+  };
+  const nonClubPiles = () => {
+    const piles = resolveItemPileEnum();
+    return new Set([piles.STORAGE ?? 10, piles.TRANSFER ?? 5, piles.PURCHASED ?? 8]
+      .filter((pile) => pile != null && pile !== (piles.CLUB ?? 7)));
+  };
+  const markInventoryUncertain = (sources = INVENTORY_SOURCES, reason = "unknown") => {
+    for (const source of sources) inventoryFreshness.uncertain.add(source);
+    if (sources.includes("club")) inventoryFreshness.clubCompleteContext = null;
+    log("debug", "[EA Data] Inventory marked uncertain", { sources: [...sources], reason });
+    try { clearPlayersSnapshotCache({ clearWarmLookup: true, bumpRevision: true }); } catch {}
+  };
+
+  // After EA confirms that items left the user's piles (submit, points batch),
+  // remove those exact IDs from every EA item index and drop our snapshots.
+  // EA's own cleanup removes by `item.pile` and misses pile-0 reload copies
+  // and storage items its points search filed in the club index.
+  const evictConfirmedEaItems = (ids = [], reason = "consumed") => {
+    const list = [...new Set((ids ?? []).filter((id) => id != null && String(id) !== "0").map(Number))]
+      .filter(Number.isFinite);
+    const itemRepo = window.repositories?.Item;
+    if (itemRepo && list.length) {
+      const caches = [itemRepo.getClub?.()?.items, itemRepo.storage, itemRepo.unassigned, itemRepo.transfer];
+      for (const id of list) {
+        for (const cache of caches) {
+          try { cache?.remove?.(id); } catch {}
+        }
+      }
+    }
+    log("debug", "[EA Data] Evicted confirmed items", { count: list.length, reason });
+    try { clearPlayersSnapshotCache({ clearWarmLookup: true, bumpRevision: true }); } catch {}
+    return list.length;
   };
 
   const DEFAULT_SEARCH_PAGE_DELAY_SECONDS = 0.25;
@@ -828,6 +1008,19 @@
       }
 
       const data = result?.data;
+      // Inventory snapshots must not be built from a partial crawl: a failed
+      // page is an error, unlike a successful empty page.
+      if (
+        delayConfig?.failClosed === true &&
+        !((result?.success === true || result?.success == null) && data)
+      ) {
+        const error = new Error(
+          `Inventory page ${telemetry.pages + 1} failed (status ${result?.status ?? "?"}, error ${result?.error ?? "?"}).`,
+        );
+        error.code = "EA_INVENTORY_PAGE_FAILED";
+        error.status = result?.status ?? null;
+        throw error;
+      }
       const pageItems = data?.items ?? [];
       telemetry.pages += 1;
       items.push(...pageItems);
@@ -1418,13 +1611,35 @@
     return persona == null || typeof persona.isPC !== "boolean" ? null : persona.isPC ? "pc" : "console";
   };
 
+  // A one-way fingerprint of the UTAS session id. EA's automatic 401 re-auth
+  // swaps the session without resetting item repositories, so a new session
+  // starts a new context epoch. The id itself is never stored or logged.
+  const readUtasSessionFingerprint = () => {
+    let id = null;
+    try {
+      id = typeof services !== "undefined" ? services?.Authentication?.getUtasSession?.()?.id : null;
+    } catch {}
+    if (id == null || id === "") return null;
+    let hash = 0x811c9dc5;
+    const text = String(id);
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash;
+  };
+
   const getPriceActionContext = () => {
     const user = typeof services !== "undefined" ? services?.User?.getUser?.() : null;
     const persona = user?.getSelectedPersona?.();
     const key = `${user?.id ?? user?.nucleusId ?? ""}:${persona?.id ?? ""}:${getPricePlatform()}`;
-    if (priceActionPersona !== persona || priceActionKey !== key) {
+    const session = readUtasSessionFingerprint();
+    const sessionChanged =
+      session != null && priceActionSession != null && session !== priceActionSession;
+    if (priceActionPersona !== persona || priceActionKey !== key || sessionChanged) {
       priceActionPersona = persona; priceActionKey = key; priceActionEpoch += 1;
     }
+    if (session != null) priceActionSession = session;
     return { key, epoch: priceActionEpoch };
   };
 
@@ -1995,24 +2210,87 @@
     const service = typeof services !== "undefined" ? services?.SBC : null;
     const original = service?.submitChallenge;
     if (typeof original !== "function") return false;
+    if (hookedSbcServices.has(service)) return true;
+    const oneClick = service.submitOneClickChallenge;
+    if (typeof oneClick === "function" && !oneClick.__eaDataSubmissionGuard) {
+      const guardedOneClick = function (challenge, ...args) {
+        return enterNativeSubmission("points", oneClick, this, challenge, args);
+      };
+      Object.defineProperty(guardedOneClick, "__eaDataSubmissionGuard", { value: true });
+      service.submitOneClickChallenge = guardedOneClick;
+    }
+    // A squad submit consumes whatever squad the server holds when it lands,
+    // so no other save may replace it while that submit is pending or
+    // unresolved. EA's own save inside the submit holds a one-use permit.
+    const save = service.saveChallenge;
+    if (typeof save === "function" && !save.__eaDataSaveFence) {
+      const fencedSave = function (challenge, ...args) {
+        if (saveFence.depth > 0) return save.call(this, challenge, ...args);
+        let record = null;
+        try { record = submissionStates.get(getSubmissionKey(challenge)) ?? null; } catch {}
+        if (record?.kind === "squad") {
+          if (!record.savePermit) {
+            log("info", "[EA Data] Squad save refused while its submission is pending");
+            return refusedSubmissionObservable("EA_SUBMIT_IN_FLIGHT");
+          }
+          record.savePermit = false;
+          saveFence.depth += 1;
+          try {
+            return save.call(this, challenge, ...args); // the submit's own save
+          } finally {
+            saveFence.depth -= 1;
+          }
+        }
+        let key = null;
+        try { key = getSubmissionKey(challenge); } catch {}
+        if (key == null) return save.call(this, challenge, ...args);
+        pendingSquadSaves.set(key, (pendingSquadSaves.get(key) ?? 0) + 1);
+        let open = true;
+        const release = () => {
+          if (!open) return;
+          open = false;
+          const left = (pendingSquadSaves.get(key) ?? 1) - 1;
+          if (left > 0) pendingSquadSaves.set(key, left);
+          else pendingSquadSaves.delete(key);
+        };
+        let response;
+        saveFence.depth += 1;
+        try {
+          response = save.call(this, challenge, ...args);
+        } catch (error) {
+          release();
+          throw error;
+        } finally {
+          saveFence.depth -= 1;
+        }
+        // Attached before the caller's observer, so the count is released
+        // before the caller can go on to submit.
+        try {
+          const owner = {};
+          response?.observe?.(owner, (observer, result) => {
+            if (result?.success !== true && result?.success !== false && !result?.error) return;
+            try { (observer || response)?.unobserve?.(owner); } catch {}
+            release();
+          });
+        } catch { release(); }
+        return response;
+      };
+      Object.defineProperty(fencedSave, "__eaDataSaveFence", { value: true });
+      service.saveChallenge = fencedSave;
+    }
+    hookedSbcServices.add(service);
     if (original.__eaDataPurchaseCompletion) return true;
     const wrapped = function (challenge, ...args) {
       let completion = null;
       try { completion = { action: "complete", contextKey: getPriceActionContext().key,
         ownerIds: [getConceptPurchaseOwnerId(challenge)], before: Date.now() }; } catch {}
-      const response = original.call(this, challenge, ...args);
-      try {
-        const owner = {};
-        response?.observe?.(owner, (observer, result) => {
-          if (result?.success !== true && result?.success !== false && !result?.error) return;
-          try { (observer || response)?.unobserve?.(owner); } catch {}
-          if (result?.success === true && !result?.error && completion) void callPurchaseReceiptBridge(completion).catch(error =>
-            log("debug", "[EA Data] Native purchase allocation completion pending", error));
-        });
-      } catch {}
-      return response;
+      return enterNativeSubmission("squad", original, this, challenge, args, () => {
+        if (completion) void callPurchaseReceiptBridge(completion).catch(error =>
+          log("debug", "[EA Data] Native purchase allocation completion pending", error));
+      });
     };
     Object.defineProperty(wrapped, "__eaDataPurchaseCompletion", { value: true });
+    Object.defineProperty(wrapped, "__eaDataSubmissionGuard", { value: true });
     service.submitChallenge = wrapped;
     return true;
   };
@@ -2260,6 +2538,9 @@
       id: permit.id, status, purchase });
     const late = async result => {
       const classified = classifyConceptBidResult(result);
+      if (classified.outcome === "confirmed") {
+        try { markInventoryUncertain(["club", "unassigned", "transfer"], "concept-buy-late"); } catch {}
+      }
       if (classified.outcome !== "unknown") await settle(classified.outcome);
     };
     permit.consumed = true;
@@ -2271,8 +2552,10 @@
     try { receipt = await settle(classified.outcome === "unknown" ? "pending" : classified.outcome); }
     catch { receiptPending = true; }
     if (classified.outcome !== "confirmed") {
-      if (classified.outcome === "unknown" || receiptPending)
+      if (classified.outcome === "unknown" || receiptPending) {
+        try { markInventoryUncertain(["club", "unassigned", "transfer"], "concept-buy-unknown"); } catch {}
         return { uncertain: true, receipt, amount: maximum, bidStartedAt, error: "Purchase outcome unknown. Do not buy a replacement." };
+      }
       return { success: false, receipt, bidStartedAt, error: classified.code, retryable: classified.retryable, fatal: classified.fatal };
     }
     let moveError = null;
@@ -2282,7 +2565,10 @@
         { timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
       if (moved.error || moved.success !== true) moveError = String(moved.error || "Club move pending");
     } else moveError = "Club move pending";
-    try { clearPlayersSnapshotCache({ clearWarmLookup: true, bumpRevision: true }); } catch {}
+    try {
+      if (moveError) markInventoryUncertain(["club", "unassigned"], "concept-move-unconfirmed");
+      else clearPlayersSnapshotCache({ clearWarmLookup: true, bumpRevision: true });
+    } catch {}
     return { success: true, buyPrice: amount, item, receipt, receiptPending, moveError, bidStartedAt };
   };
 
@@ -4622,6 +4908,7 @@
       dedupe = true,
       skipStats = true,
       bypassEaCache = false,
+      failClosed = false,
       lookupDelaySeconds = DEFAULT_SEARCH_PAGE_DELAY_SECONDS,
       lookupDelayAdaptive = false,
       lookupDelaySafeSeconds = DEFAULT_SEARCH_PAGE_DELAY_SECONDS,
@@ -4637,7 +4924,13 @@
     const { searchCriteria } = new UTBucketedItemSearchViewModel();
     // Even after an item reset, old club stats can make EA serve subsequent
     // pages from a partially repopulated cache.
-    if (bypassEaCache) Object.defineProperty(searchCriteria, "cacheable", { value: false });
+    // EA exposes `cacheable` as a getter without a setter, so an own property
+    // is the only per-query override.
+    if (bypassEaCache) {
+      Object.defineProperty(searchCriteria, "cacheable", {
+        value: false, configurable: true, writable: true,
+      });
+    }
     await updateSearchCriteria(searchCriteria, {
       ignoreLoaned,
       onlyFemales,
@@ -4655,7 +4948,10 @@
       safeDelaySeconds: lookupDelaySafeSeconds,
       cooldownMs: lookupDelayCooldownMs,
       profileKey: lookupDelayProfileKey,
-      warmFirstPageThreshold: 300,
+      failClosed,
+      // A cache hit returns the whole cached club on every page; a bypassed
+      // crawl never does, so it must not take the warm shortcut.
+      warmFirstPageThreshold: bypassEaCache ? undefined : 300,
       onTelemetry: (stats) => {
         if (!lookupTelemetry || typeof lookupTelemetry !== "object") return;
         lookupTelemetry.club = stats;
@@ -4678,6 +4974,7 @@
       lookupDelayCooldownMs = APPLY_LOOKUP_ADAPTIVE_COOLDOWN_MS,
       lookupDelayProfileKey = null,
       lookupTelemetry = null,
+      failClosed = false,
     } = opts;
     const criteria = formSearchCriteria({
       playerIds:
@@ -4688,6 +4985,7 @@
             : [],
     });
     return fetchAllPages(searchStorage, criteria, {
+      failClosed,
       baseDelaySeconds: lookupDelaySeconds,
       adaptive: lookupDelayAdaptive,
       safeDelaySeconds: lookupDelaySafeSeconds,
@@ -4750,7 +5048,7 @@
     return ids;
   };
 
-  const getTransferListItems = async () => {
+  const getTransferListItems = async ({ failClosed = false } = {}) => {
     const emptyTransferList = { unSoldItems: [], availableItems: [] };
     const service = services?.Item ?? services?.Club ?? null;
     const owner =
@@ -4765,11 +5063,16 @@
       owner?.getTransferListItems ??
       null;
     if (!lookup) return { unSoldItems: [], availableItems: [] };
-    const result = await observableToPromise(
+    const result = await (failClosed ? observableReadToPromise : observableToPromise)(
       lookup === owner.requestTransferItems
         ? lookup.call(owner)
         : lookup.call(owner, true),
     );
+    if (failClosed && (result?.success === false || result?.data == null)) {
+      const error = new Error("EA did not return the transfer list.");
+      error.code = "EA_INVENTORY_PAGE_FAILED";
+      throw error;
+    }
     const data = result?.data ?? { unSoldItems: [], availableItems: [] };
     const markTransfer = (items) => {
       const list = Array.isArray(items) ? items : [];
@@ -4827,7 +5130,7 @@
     return markItemsAsUnassigned([]);
   };
 
-  const getUnassignedItems = async ({ refresh = false } = {}) => {
+  const getUnassignedItems = async ({ refresh = false, failClosed = false } = {}) => {
     const lookup = services?.Item?.getUnassignedItems ?? null;
     let initial = [];
     if (typeof lookup === "function") {
@@ -4847,16 +5150,24 @@
       return initial;
     }
 
+    let requestFailed = false;
     try {
-      const requested = extractUnassignedItemsFromResult(
-        await sbcApiCall(
-          "requestUnassignedItems",
-          () => observableToPromise(services.Item.requestUnassignedItems()),
-          { minGapMs: 400, maxAttempts: 1 },
-        ),
+      const response = await sbcApiCall(
+        "requestUnassignedItems",
+        () => observableReadToPromise(services.Item.requestUnassignedItems()),
+        { minGapMs: 400, maxAttempts: 1 },
       );
+      requestFailed = response?.success === false;
+      const requested = requestFailed ? null : extractUnassignedItemsFromResult(response);
       if (Array.isArray(requested)) return requested;
-    } catch {}
+    } catch {
+      requestFailed = true;
+    }
+    if (failClosed) {
+      const error = new Error("EA did not return the unassigned pile.");
+      error.code = "EA_INVENTORY_PAGE_FAILED";
+      throw error;
+    }
 
     if (typeof lookup === "function") {
       try {
@@ -5013,19 +5324,47 @@
     ensureOwnedInventoryContext();
     const key = String(source ?? "");
     if (!key) return [];
+    const context = getPriceActionContext();
+    const contextKey = `${context.key}:${context.epoch}`;
+    const uncertain = inventoryFreshness.uncertain.has(key);
+    // EA's cacheable club search can certify a partial club (old stats, a
+    // reset or partially filled repository), so the club is read through
+    // EA's cache only after a full bypassed crawl in this context.
+    // Every pile is read authoritatively once per account/persona/session.
+    const hard =
+      force ||
+      uncertain ||
+      inventoryFreshness.completeContext[key] !== contextKey ||
+      (key === "club" && inventoryFreshness.clubCompleteContext !== contextKey);
     const cached = rawInventoryCache[key] ?? null;
-    if (!force && cached && Date.now() - cached.at < ttlMs) {
+    if (!hard && cached && Date.now() - cached.at < ttlMs) {
       return cached.data;
     }
     const inFlight = rawInventoryInFlight[key] ?? null;
-    if (!force && inFlight) return inFlight;
+    // A caller that needs a hard read never joins a weaker one, and no caller
+    // joins a read started in another account, persona or session.
+    if (inFlight && inFlight.contextKey === contextKey && (!hard || inFlight.hard)) return inFlight;
     const epoch = playersSnapshotCacheState.epoch;
+    const startedAt = Date.now();
+    // A hard read supersedes any read already running for this source.
+    const generation = (inventoryFreshness.generation[key] =
+      (inventoryFreshness.generation[key] ?? 0) + (hard ? 1 : 0));
+    const taintAtStart = inventoryFreshness.taint[key] ?? 0;
+    // EA's DAO files each page in its repository before we see it, so a read
+    // that turns out obsolete has still written there. Whichever read won,
+    // EA's cache for this source is not trusted until a later hard read.
+    const taintSource = () => {
+      inventoryFreshness.taint[key] = (inventoryFreshness.taint[key] ?? 0) + 1;
+      inventoryFreshness.uncertain.add(key);
+      inventoryFreshness.completeContext[key] = null;
+      if (key === "club") inventoryFreshness.clubCompleteContext = null;
+    };
 
     const promise = (async () => {
       let data = [];
       switch (key) {
         case "club":
-          if (force) {
+          if (hard) {
             try { window.repositories?.Item?.getClub?.()?.items?.reset?.(); } catch {}
           }
           data = await getClubItems({
@@ -5033,32 +5372,71 @@
             excludeActiveSquad: false,
             dedupe: true,
             skipStats: true,
-            bypassEaCache: force,
+            bypassEaCache: hard,
+            failClosed: true,
           });
+          // EA's One-Click search files storage, unassigned and transfer
+          // results in its club index; they are not club cards.
+          data = (Array.isArray(data) ? data : []).filter((item) => !nonClubPiles().has(item?.pile));
           break;
         case "storage":
-          if (force) markEaItemPilesDirty("STORAGE");
-          data = await getStorageItems({});
+          if (hard) markEaItemPilesDirty("STORAGE");
+          data = await getStorageItems({ failClosed: true });
           break;
         case "unassigned":
-          if (force) markEaItemPilesDirty("PURCHASED");
-          data = await getUnassignedItems({ refresh: true });
+          if (hard) markEaItemPilesDirty("PURCHASED");
+          data = await getUnassignedItems({ refresh: true, failClosed: hard });
           break;
         case "transfer": {
-          if (force) markEaItemPilesDirty("TRANSFER");
-          const { unSoldItems, availableItems } = await getTransferListItems();
+          if (hard) markEaItemPilesDirty("TRANSFER");
+          const { unSoldItems, availableItems } = await getTransferListItems({ failClosed: hard });
           data = (unSoldItems ?? []).concat(availableItems ?? []);
           break;
         }
         default:
           data = [];
       }
-      if (epoch !== playersSnapshotCacheState.epoch) throw new Error('Player inventory changed during fetch. Try again.');
+      // Drop results that finished after an invalidation, or after the
+      // account, persona or UTAS session changed.
+      if (epoch !== playersSnapshotCacheState.epoch || !isPriceActionContextCurrent(context)) {
+        taintSource();
+        throw new Error('Player inventory changed during fetch. Try again.');
+      }
+      if (inventoryFreshness.generation[key] !== generation) {
+        taintSource();
+        const newer = rawInventoryInFlight[key];
+        if (newer && newer !== promise) return newer;
+        if (rawInventoryCache[key]) return rawInventoryCache[key].data;
+        throw new Error('Player inventory changed during fetch. Try again.');
+      }
       rawInventoryCache[key] = { at: Date.now(), data };
+      // An obsolete read that landed during this one leaves the source uncertain.
+      if (hard && (inventoryFreshness.taint[key] ?? 0) === taintAtStart) {
+        inventoryFreshness.uncertain.delete(key);
+        inventoryFreshness.completeContext[key] = contextKey;
+        if (key === "club") inventoryFreshness.clubCompleteContext = contextKey;
+      }
+      log("debug", "[EA Data] Inventory read", {
+        source: key,
+        tier: hard ? "hard" : "warm",
+        trigger: force ? "forced" : uncertain ? "uncertain" : hard ? "first-in-session" : "ttl",
+        items: Array.isArray(data) ? data.length : 0,
+        ms: Date.now() - startedAt,
+      });
       return data;
-    })().finally(() => {
+    })().catch((error) => {
+      if (inventoryFreshness.generation[key] === generation) {
+        rawInventoryCache[key] = null;
+        inventoryFreshness.uncertain.add(key);
+        inventoryFreshness.completeContext[key] = null;
+        if (key === "club") inventoryFreshness.clubCompleteContext = null;
+      }
+      throw error;
+    }).finally(() => {
       if (rawInventoryInFlight[key] === promise) rawInventoryInFlight[key] = null;
     });
+    promise.hard = hard;
+    promise.contextKey = contextKey;
 
     rawInventoryInFlight[key] = promise;
     return promise;
@@ -5586,14 +5964,41 @@
     if (!movable.length) return 0;
     const result = await observableToPromise(services.Item.move(movable, clubPile));
     if (result?.success === false || result?.error != null) {
+      // Some items may have moved before EA reported the failure.
+      markInventoryUncertain(["club", "storage", "unassigned", "transfer"], "move-failed");
       const error = new Error(
         `Could not move players to club (status ${result?.status ?? "?"}, error ${result?.error ?? "?"}).`,
       );
       error.code = "EA_ITEM_MOVE_FAILED";
+      error.outcome = { phase: "move", kind: classifySbcOutcome(result), status: result?.status ?? null,
+        code: result?.error ?? null, message: readSbcOutcomeMessage(result) || null, violations: [] };
       throw error;
     }
+    // EA reports the item ids it actually moved; count those, not the request.
+    const confirmedIds =
+      result?.data?.itemIds ??
+      result?.raw?.response?.itemIds ??
+      result?.raw?.data?.itemIds ??
+      null;
+    if (!Array.isArray(confirmedIds)) {
+      // EA's own UI reads data.itemIds; without it nothing is confirmed.
+      markInventoryUncertain(["club", "storage", "unassigned", "transfer"], "move-unconfirmed");
+      const error = new Error("EA did not confirm which players moved to the club.");
+      error.code = "EA_ITEM_MOVE_UNCONFIRMED";
+      error.outcome = { phase: "move", kind: "unresolved", status: result?.status ?? null,
+        code: null, message: null, violations: [] };
+      throw error;
+    }
+    const movedCount = movable.filter((item) =>
+      confirmedIds.some((id) => String(id) === String(item?.id))).length;
+    // Piles changed: our snapshots are stale even if the later save fails.
+    // EA's own move service updates its item repositories.
+    try { clearPlayersSnapshotCache({ clearWarmLookup: true, bumpRevision: true }); } catch {}
+    if (movedCount < movable.length) {
+      log("debug", "[EA Data] Partial move to club", { requested: movable.length, moved: movedCount });
+    }
     await delay(0.5);
-    return movable.length;
+    return movedCount;
   };
 
   const getStoragePlayers = async (duplicateDefIds, options = {}) => {
@@ -6057,12 +6462,29 @@
 
 
 
+  // A save is a write (EA POSTs it when the challenge has not started), so
+  // it is sent once and a lost answer is reported as unresolved.
   const saveChallenge = (challenge) =>
     sbcApiCall(
       "saveChallenge",
-      () => observableToPromise(services.SBC.saveChallenge(challenge)),
-      { minGapMs: SBC_AUTOMATION_MIN_GAP_MS, maxAttempts: 3 },
+      () => observableMutationToPromise(services.SBC.saveChallenge(challenge)),
+      { minGapMs: SBC_AUTOMATION_MIN_GAP_MS, maxAttempts: 1 },
     );
+
+  // The only evidence of what EA saved: a fresh GET of the challenge squad.
+  // services.SBC.loadChallenge can answer from memory, so it is not used.
+  const loadSavedSquadForVerification = async (challenge) => {
+    const dao = services?.SBC?.sbcDAO;
+    if (typeof dao?.loadChallenge !== "function" || challenge?.id == null) return null;
+    const result = await sbcApiCall(
+      "loadChallenge.verify",
+      () => observableReadToPromise(dao.loadChallenge(challenge.id, true)),
+      { minGapMs: SBC_AUTOMATION_MIN_GAP_MS, maxAttempts: 2 },
+    );
+    return result?.success === true && typeof result?.data?.squad?.getPlayers === "function"
+      ? result
+      : null;
+  };
 
   const restoreReloadedItemPiles = (loadedItems, appliedItems) => {
     const pilesById = new Map(
@@ -6079,7 +6501,14 @@
   };
 
   const applySolutionToChallenge = async (challenge, ids, options = {}) => {
-    if (!challenge?.squad) return [];
+    if (!challenge?.squad) {
+      verifiedApplyByChallenge.delete(challenge);
+      const error = new Error("The challenge squad is not loaded, so nothing was applied.");
+      error.code = "EA_APPLY_UNVERIFIED";
+      throw error;
+    }
+    // A new apply invalidates whatever an earlier apply verified.
+    verifiedApplyByChallenge.delete(challenge);
     const lookupKey = options.lookupKey ?? "id";
     const playerById = options?.playerById ?? null;
     const preHydratedChallenge = options?.preHydratedChallenge === true;
@@ -6682,10 +7111,10 @@
     let saveRes = await withPerf("saveMs", "saveCount", () =>
       saveChallenge(challenge),
     );
-    if (isSbcAutomationActive() && saveRes?.success !== true) {
-      throw new Error(
-        `saveChallenge failed (status ${saveRes?.status ?? "?"}, error ${saveRes?.error ?? "?"})`,
-      );
+    // A rejected or unknown save ends this attempt: no second save, no
+    // submit, and the caller sees EA's reason.
+    if (saveRes?.success !== true) {
+      throw createSbcOutcomeError("save", saveRes, "Saving the squad");
     }
 
     // Hydrate applied items from DAO load, then push them
@@ -6693,19 +7122,19 @@
     const resolveLoadedSquadEntity = (loaded) =>
       loaded?.data?.squad ?? loaded?.squad ?? null;
     const lastLoaded = await withPerf("loadMs", "loadCount", () =>
-      loadChallenge(challenge, true, { force: true }),
+      loadSavedSquadForVerification(challenge),
     );
-    let canonicalSquadEntity =
-      resolveLoadedSquadEntity(lastLoaded) ?? squadEntity ?? null;
+    // Only a squad EA returned is evidence of what was saved. The live squad
+    // we just populated is not, so without a reload nothing is verified.
+    let reloadedSquadEntity = resolveLoadedSquadEntity(lastLoaded);
+    let reloadAuthoritative = typeof reloadedSquadEntity?.getPlayers === "function";
+    let canonicalSquadEntity = reloadedSquadEntity ?? squadEntity ?? null;
     let attemptSlots =
       canonicalSquadEntity?.getPlayers?.() ??
-      lastLoaded?.data?.squad?.getPlayers?.() ??
       squadEntity?.getPlayers?.() ??
-      lastLoaded?.data?.squad ??
-      squadEntity ??
       [];
     const attemptSummary = summarizeSquad(attemptSlots, "apply");
-    if (attemptSummary?.missingAfterApply?.length) {
+    if (reloadAuthoritative && attemptSummary?.missingAfterApply?.length) {
       perf.retryTriggered = true;
       perf.retryMissingCount = attemptSummary.missingAfterApply.length;
       const refreshedLookup = await getCachedLookup();
@@ -6724,6 +7153,9 @@
         perf.movedItemCount += movedMissing;
         perf.moveCallsWithWork += 1;
       }
+      // Re-saving is only useful when cards had to be moved into the club.
+      // A card that is simply gone would be dropped again by an identical
+      // save, so that case goes straight to the missing-inventory error.
       if (movedMissing > 0) {
         const updatedLookup = await getCachedLookup(true);
         applyLookup.clear();
@@ -6734,63 +7166,55 @@
           applyLookup.set(match.id, match);
           applyLookup.set(String(match.id), match);
         }
-      }
-      playersToApply = buildPreservedSlotList(
-        squadEntity,
-        applyIds,
-        applyLookup.size ? applyLookup : refreshedLookup,
-        effectiveSlotSolution,
-        preserveExistingValid,
-      );
-      const retryConceptItems = playersToApply.filter((item) => {
-        if (!item) return false;
-        try {
-          if (typeof item?.isConcept === "function")
-            return Boolean(item.isConcept());
-        } catch {}
-        return Boolean(item?.concept);
-      });
-      if (retryConceptItems.length) {
-        const error = new Error(
-          `Cannot apply squad: ${retryConceptItems.length} player(s) missing from club/storage (concept cards).`,
+        playersToApply = buildPreservedSlotList(
+          squadEntity,
+          applyIds,
+          applyLookup.size ? applyLookup : refreshedLookup,
+          effectiveSlotSolution,
+          preserveExistingValid,
         );
-        error.code = "EA_APPLY_IDS_MISSING";
-        error.meta = {
-          conceptCount: retryConceptItems.length,
-          requestedCount: applyIds?.length ?? 0,
-          unresolvedIds,
-        };
-        throw error;
-      }
-      squadEntity.removeAllItems?.();
-      squadEntity.setPlayers(playersToApply, true);
-      await delay(0.5);
-      saveRes = await withPerf("saveMs", "saveCount", () =>
-        saveChallenge(challenge),
-      );
-      if (isSbcAutomationActive() && saveRes?.success !== true) {
-        throw new Error(
-          `saveChallenge failed (status ${saveRes?.status ?? "?"}, error ${saveRes?.error ?? "?"})`,
+        const retryConceptItems = playersToApply.filter((item) => {
+          if (!item) return false;
+          try {
+            if (typeof item?.isConcept === "function")
+              return Boolean(item.isConcept());
+          } catch {}
+          return Boolean(item?.concept);
+        });
+        if (retryConceptItems.length) {
+          const error = new Error(
+            `Cannot apply squad: ${retryConceptItems.length} player(s) missing from club/storage (concept cards).`,
+          );
+          error.code = "EA_APPLY_IDS_MISSING";
+          error.meta = {
+            conceptCount: retryConceptItems.length,
+            requestedCount: applyIds?.length ?? 0,
+            unresolvedIds,
+          };
+          throw error;
+        }
+        squadEntity.removeAllItems?.();
+        squadEntity.setPlayers(playersToApply, true);
+        await delay(0.5);
+        saveRes = await withPerf("saveMs", "saveCount", () =>
+          saveChallenge(challenge),
         );
+        if (saveRes?.success !== true) {
+          throw createSbcOutcomeError("save", saveRes, "Saving the squad");
+        }
+        const retryLoaded = await withPerf("loadMs", "loadCount", () =>
+          loadSavedSquadForVerification(challenge),
+        );
+        reloadedSquadEntity = resolveLoadedSquadEntity(retryLoaded);
+        reloadAuthoritative = typeof reloadedSquadEntity?.getPlayers === "function";
+        canonicalSquadEntity =
+          reloadedSquadEntity ?? canonicalSquadEntity ?? squadEntity ?? null;
+        attemptSlots =
+          canonicalSquadEntity?.getPlayers?.() ??
+          squadEntity?.getPlayers?.() ??
+          [];
+        summarizeSquad(attemptSlots, "apply-retry");
       }
-      const retryLoaded = await withPerf("loadMs", "loadCount", () =>
-        loadChallenge(challenge, true, {
-          force: true,
-        }),
-      );
-      canonicalSquadEntity =
-        resolveLoadedSquadEntity(retryLoaded) ??
-        canonicalSquadEntity ??
-        squadEntity ??
-        null;
-      attemptSlots =
-        canonicalSquadEntity?.getPlayers?.() ??
-        retryLoaded?.data?.squad?.getPlayers?.() ??
-        squadEntity?.getPlayers?.() ??
-        retryLoaded?.data?.squad ??
-        squadEntity ??
-        [];
-      summarizeSquad(attemptSlots, "apply-retry");
     }
 
     const finalItems = Array.isArray(attemptSlots)
@@ -6818,15 +7242,31 @@
     try {
       clearPlayersSnapshotCache();
     } catch {}
-    const identity = compareAppliedIdentity(playersToApply, finalItems);
+    const identity = reloadAuthoritative
+      ? compareAppliedIdentity(playersToApply, finalItems, { strict: true })
+      : { ok: false, missing: [], extra: [], verifiedItems: [], unverified: true };
     if (saveRes?.success === true && identity.ok) {
       verifiedApplyByChallenge.set(challenge, identity.verifiedItems);
     } else {
       verifiedApplyByChallenge.delete(challenge);
     }
-    if (isSbcAutomationActive() && !identity.ok) {
-      const error = new Error(`Cannot apply squad: ${identity.missing.length} player(s) were missing from the saved squad.`);
+    if (identity.missing.length) {
+      // EA saved the squad without some requested cards (typically cards the
+      // account no longer owns). Report it as missing inventory so callers
+      // run their single bounded refresh and re-solve.
+      const error = new Error(`Cannot apply squad: ${identity.missing.length} player(s) missing from club/storage were not saved.`);
       error.code = "EA_APPLY_IDS_MISSING";
+      error.outcome = { phase: "reload", kind: "ownership", missing: identity.missing };
+      throw error;
+    }
+    if (!identity.ok) {
+      const error = new Error(
+        identity.unverified
+          ? "The saved squad could not be reloaded, so it was not verified. It was not submitted."
+          : `The saved squad contains ${identity.extra.length} unexpected player(s). It was not submitted.`,
+      );
+      error.code = identity.unverified ? "EA_APPLY_UNVERIFIED" : "EA_APPLY_SQUAD_MISMATCH";
+      error.outcome = { phase: "reload", kind: identity.unverified ? "unresolved" : "rejected", extra: identity.extra };
       throw error;
     }
     recordApplyPerfRun({
@@ -6950,7 +7390,7 @@
     return { id: String(id), definitionId: item.definitionId ?? null };
   };
 
-  const compareAppliedIdentity = (requestedEntries, loadedEntries) => {
+  const compareAppliedIdentity = (requestedEntries, loadedEntries, { strict = false } = {}) => {
     const requested = experimentToArray(requestedEntries).map(toIdentityItem).filter(Boolean);
     const loaded = experimentToArray(loadedEntries).map(toIdentityItem).filter(Boolean);
     const unclaimed = new Map(loaded.map((item) => [item.id, item]));
@@ -6964,8 +7404,10 @@
     }
     const unresolved = [];
     for (const item of missing) {
+      // Strict mode requires the exact item IDs: another copy of the same
+      // definition may be reserved for a later plan.
       const substitute =
-        item.definitionId == null
+        strict || item.definitionId == null
           ? null
           : Array.from(unclaimed.values()).find(
               (candidate) => String(candidate.definitionId) === String(item.definitionId),
@@ -6973,9 +7415,12 @@
       if (substitute) unclaimed.delete(substitute.id);
       else unresolved.push(item.id);
     }
+    // In strict mode a saved card that nobody requested is a mismatch.
+    const extra = strict ? Array.from(unclaimed.keys()) : [];
     return {
-      ok: unresolved.length === 0,
+      ok: unresolved.length === 0 && extra.length === 0,
       missing: unresolved,
+      extra,
       verifiedItems: loaded,
     };
   };
@@ -6989,7 +7434,9 @@
     slotSolution,
     preserveExistingValid = false,
     onApplied,
+    state = {},
   }) => {
+    verifiedApplyByChallenge.delete(challenge);
     if (!challenge?.squad) {
       return {
         ok: false,
@@ -7049,6 +7496,9 @@
     const resolvedItems = ids
       .map((id) => experimentLookupById(applyLookup, id))
       .filter(Boolean);
+    // From here on requests change server state; falling back to another
+    // apply mode would repeat them.
+    state.mutated = true;
     const movedCount = await moveItemsToClub(resolvedItems);
     let effectiveLookup = applyLookup;
     if (movedCount > 0 && typeof getLookup === "function") {
@@ -7077,11 +7527,19 @@
     liveSquad.setPlayers(playersForSet, true);
 
     const saveResult = await saveChallenge(challenge);
-    const loaded = await loadChallenge(challenge, true, { force: true });
-    const loadedItems = experimentGetLoadedItems(loaded, challenge);
+    if (saveResult?.success !== true) {
+      // Nothing to verify after a rejected or unknown save.
+      verifiedApplyByChallenge.delete(challenge);
+      return { ok: false, reason: "SAVE_FAILED", mutated: true, saveResult,
+        requested: ids.length, appliedCount: 0, mismatchedIds: [], movedToClub: movedCount };
+    }
+    const loaded = await loadSavedSquadForVerification(challenge);
+    // Only a squad EA returned from the server proves what was saved.
+    const reloadAuthoritative = Boolean(loaded);
+    const loadedItems = reloadAuthoritative ? experimentGetLoadedItems(loaded, challenge) : [];
     const loadedItemsForUi = experimentGetLoadedUiItems(loaded, challenge);
     restoreReloadedItemPiles(loadedItemsForUi, playersForSet);
-    liveSquad.setPlayers(loadedItemsForUi, true);
+    if (reloadAuthoritative) liveSquad.setPlayers(loadedItemsForUi, true);
     try {
       challenge.squad = liveSquad;
     } catch {}
@@ -7094,8 +7552,10 @@
     const saveSucceeded = saveResult?.success === true;
     // Matching counts are not proof: the reload must contain the items that
     // were requested (or a same-definition copy EA canonicalised).
-    const identity = compareAppliedIdentity(playersForSet, loadedItems);
-    if (saveSucceeded && !isPartialApply && identity.ok) {
+    const identity = reloadAuthoritative
+      ? compareAppliedIdentity(playersForSet, loadedItems, { strict: true })
+      : { ok: false, missing: [], extra: [], verifiedItems: [], unverified: true };
+    if (saveSucceeded && reloadAuthoritative && !isPartialApply && identity.ok) {
       verifiedApplyByChallenge.set(challenge, identity.verifiedItems);
     } else {
       verifiedApplyByChallenge.delete(challenge);
@@ -7114,14 +7574,17 @@
     } catch {}
 
     return {
-      ok: saveSucceeded && !isPartialApply && identity.ok,
+      ok: saveSucceeded && reloadAuthoritative && !isPartialApply && identity.ok,
       reason: !saveSucceeded
         ? "SAVE_FAILED"
-        : isPartialApply
-          ? "PARTIAL_APPLY"
-          : !identity.ok
-            ? "SQUAD_MISMATCH"
-            : null,
+        : !reloadAuthoritative
+          ? "RELOAD_UNVERIFIED"
+          : isPartialApply || identity.missing.length
+            ? "PARTIAL_APPLY"
+            : !identity.ok
+              ? "SQUAD_MISMATCH"
+              : null,
+      mutated: true,
       saveResult,
       requested: ids.length,
       appliedCount,
@@ -7211,6 +7674,7 @@
       warmLookup ?? (targetedLookupCoveredAll ? targetedLookup : null);
 
     const result = await applyExperimentalHybridResearch({
+      state: options?.applyState ?? {},
       challenge,
       solutionIds: ids,
       lookup: seedLookup,
@@ -7246,21 +7710,69 @@
     return result;
   };
 
-  const applySolutionWithSelectedMode = async (
+  const createHybridApplyError = (result) => {
+    if (result?.reason === "SAVE_FAILED") {
+      return createSbcOutcomeError("save", result.saveResult, "Saving the squad");
+    }
+    if (result?.reason === "PARTIAL_APPLY") {
+      const error = new Error(
+        `Cannot apply squad: ${result?.mismatchedIds?.length || 1} player(s) missing from club/storage were not saved.`,
+      );
+      error.code = "EA_APPLY_IDS_MISSING";
+      error.outcome = { phase: "reload", kind: "ownership", missing: result?.mismatchedIds ?? [] };
+      return error;
+    }
+    const error = new Error(
+      result?.reason === "RELOAD_UNVERIFIED"
+        ? "The saved squad could not be reloaded, so it was not verified."
+        : "The saved squad does not match the requested players.",
+    );
+    error.code = result?.reason === "RELOAD_UNVERIFIED" ? "EA_APPLY_UNVERIFIED" : "EA_APPLY_SQUAD_MISMATCH";
+    error.outcome = { phase: "reload", kind: result?.reason === "RELOAD_UNVERIFIED" ? "unresolved" : "rejected" };
+    return error;
+  };
+
+  // Debug timing only (spec v3 P1-6); no behaviour change.
+  const applySolutionWithSelectedMode = async (challenge, solutionIds, options = {}) => {
+    const startedAt = Date.now();
+    let outcome = "error";
+    try {
+      const result = await applySolutionWithSelectedModeUntimed(challenge, solutionIds, options);
+      outcome = "ok";
+      return result;
+    } catch (error) {
+      outcome = error?.outcome?.kind ?? error?.code ?? "error";
+      throw error;
+    } finally {
+      log("debug", "[EA Data] Apply timing", {
+        challengeId: challenge?.id ?? null,
+        mode: normalizeApplyMode(solverApplyMode) ?? APPLY_MODE_DEFAULT,
+        outcome,
+        ms: Date.now() - startedAt,
+      });
+    }
+  };
+
+  const applySolutionWithSelectedModeUntimed = async (
     challenge,
     solutionIds,
     options = {},
   ) => {
     const mode = normalizeApplyMode(solverApplyMode) ?? APPLY_MODE_DEFAULT;
     if (mode === APPLY_MODE_EXPERIMENTAL_HYBRID) {
+      const applyState = { mutated: false };
       try {
         const experimentalResult = await applySolutionWithExperimentalHybrid(
           challenge,
           solutionIds,
-          options,
+          { ...options, applyState },
         );
         if (experimentalResult?.ok) {
           return readAppliedItemsFromChallenge(challenge);
+        }
+        if (applyState.mutated || experimentalResult?.mutated) {
+          applyState.mutated = true;
+          throw createHybridApplyError(experimentalResult);
         }
         log(
           "debug",
@@ -7271,6 +7783,11 @@
           },
         );
       } catch (error) {
+        // After a move or save was sent, default apply would repeat it.
+        if (applyState.mutated) {
+          if (!error?.code) error.code = "EA_APPLY_UNRESOLVED";
+          throw error;
+        }
         log(
           "debug",
           "[EA Data] Experimental apply failed; falling back to default apply",
@@ -8635,6 +9152,7 @@
   let priceActionPersona = null;
   let priceActionKey = null;
   let priceActionEpoch = 0;
+  let priceActionSession = null;
   const playerPriceInFlightPromises = new Map(); // playerId(string) -> Promise
   let changelogInFlight = null;
   let topbarSupportObserver = null;
@@ -11213,6 +11731,7 @@
     }
 
     if (snapshot?.allCompleted || snapshot?.setComplete) {
+      markInventoryUncertain(["unassigned"], "set-reward");
       try {
         if (typeof repositories?.Item?.unassigned?.reset === "function") {
           repositories.Item.unassigned.reset();
@@ -11274,15 +11793,237 @@
     throw error;
   };
 
-  const removeSubmittedEaItems = (items) => {
-    const itemRepo = window.repositories?.Item;
-    if (!itemRepo || !items.length) return;
-    const caches = [itemRepo.getClub?.()?.items, itemRepo.storage, itemRepo.unassigned];
-    for (const { id } of items) {
-      for (const cache of caches) {
-        try { cache?.remove?.(id); } catch {}
-      }
+  // One guard for every submission, at EA's own submit methods, so the
+  // extension's calls and the native Submit buttons share it:
+  //  - one submission per persona + challenge at a time;
+  //  - a submission with no answer after MUTATION_UNRESOLVED_AFTER_MS stays
+  //    "unresolved" until EA answers late or the server shows it committed;
+  //    unchanged progress alone never unlocks it;
+  //  - item IDs of a committed submission are never submitted again.
+  // EA's FCHttpRequest re-authenticates and resends only after a 401. We
+  // assume, without live proof, that a 401 is refused before processing.
+  const submissionStates = new Map();
+  const consumedSubmissionIds = new Set();
+  const SUBMISSION_GUARD_CODES = new Set([
+    "EA_SUBMIT_IN_FLIGHT", "EA_SUBMIT_UNRESOLVED", "EA_SUBMIT_ALREADY_COMMITTED", "EA_SUBMIT_SETTLED",
+    "EA_SUBMIT_SAVE_PENDING",
+  ]);
+  // Squad saves EA's UI (or anything else) started for a challenge and that
+  // have not settled. A submit consumes the server's squad as it is when the
+  // submit lands, so an earlier save still in flight could replace it.
+  const pendingSquadSaves = new Map();
+  // SBC service objects already hooked. Other extensions (FC27 Enhancer, seen
+  // live) wrap these instance methods over ours and call through, so a method
+  // without our flags does not mean the guard is missing; wrapping again
+  // would nest the guard inside itself and refuse its own submission.
+  const hookedSbcServices = new WeakSet();
+  // Depth of fenced saves currently dispatching. A save re-entering the
+  // fence from inside one (through a foreign wrapper) is that same save.
+  const saveFence = { depth: 0 };
+  // EA's One-Click service copies challengeId straight from the server reply
+  // (its score falls back to local state), so a success without it carries
+  // no server evidence that the batch counted.
+  const isSparsePointsAcknowledgement = (result) =>
+    result?.success === true && result?.data?.challengeId == null;
+  const getSubmissionKey = (challenge) => {
+    const context = getPriceActionContext();
+    return `${context.key}:${readNumeric(challenge?.setId) ?? "?"}:${readNumeric(challenge?.id) ?? "?"}`;
+  };
+  const readChallengeProgress = (challenge) => ({
+    status: challenge?.status ?? null,
+    timesCompleted: readNumeric(challenge?.timesCompleted) ?? null,
+    submittedScore: readNumeric(challenge?.submittedScore) ?? null,
+  });
+  const SUBMISSION_GUARD_MESSAGES = {
+    EA_SUBMIT_IN_FLIGHT: "A submission for this challenge is already in progress.",
+    EA_SUBMIT_UNRESOLVED:
+      "EA has not confirmed the previous submission, so it may have gone through. Reload the web app before submitting again.",
+    EA_SUBMIT_ALREADY_COMMITTED:
+      "These players were already submitted. Reload the SBC before submitting again.",
+    EA_SUBMIT_SETTLED:
+      "The previous submission for this challenge has just been settled. Check the challenge, then submit again.",
+    EA_SUBMIT_SAVE_PENDING:
+      "A squad save for this challenge is still in progress. Submit again once it has finished.",
+    EA_SUBMIT_UNCONFIRMED:
+      "EA accepted the submission without confirming it, so it may not have counted. Reload the web app before submitting again.",
+  };
+  const refusedSubmissionObservable = (code) => {
+    const observable = new EAObservable();
+    // Observers attach after the call returns.
+    setTimeout(() => observable.notify({ success: false, status: null, data: null,
+      error: { code, message: SUBMISSION_GUARD_MESSAGES[code] } }), 0);
+    return observable;
+  };
+  const normalizeNativeSubmitResult = (result) => ({
+    success: result?.success,
+    status: result?.status ?? null,
+    error: result?.error?.code ?? result?.error ?? undefined,
+    errorMessage: result?.error?.message ?? null,
+    data: result?.data ?? null,
+  });
+  const recordCommittedSubmission = (ids, reason, context = null) => {
+    for (const id of ids) consumedSubmissionIds.add(String(id));
+    // EA item IDs are only meaningful in the repository they came from.
+    if (context && !isPriceActionContextCurrent(context)) {
+      markInventoryUncertain(INVENTORY_SOURCES, reason);
+      return;
     }
+    try { evictConfirmedEaItems(ids, reason); } catch {}
+  };
+  const settleSubmissionRecord = (key, record, result) => {
+    let kind = classifySbcOutcome(normalizeNativeSubmitResult(result));
+    if (kind === "ok" && record.kind === "points" && isSparsePointsAcknowledgement(result)) {
+      log("info", "[EA Data] Points submission acknowledged without server confirmation");
+      kind = "unresolved";
+    }
+    const current = submissionStates.get(key) === record;
+    if (kind === "ok") {
+      recordCommittedSubmission(record.ids, record.late ? "submit-late" : "submit", record.context);
+      if (current) submissionStates.delete(key);
+    } else if (kind === "unresolved") {
+      if (current) record.phase = "unresolved";
+      markInventoryUncertain(INVENTORY_SOURCES, "submit-unresolved");
+    } else if (current) {
+      submissionStates.delete(key);
+    }
+    return kind;
+  };
+
+  // Server-side progress for an unresolved record, read straight from the
+  // DAO (the service answers from its cache, and sbcApiCall would queue
+  // behind the very submission that is waiting on this read).
+  const reconcileSubmissionRecord = async (key, record) => {
+    const dao = services?.SBC?.sbcDAO;
+    if (typeof dao?.getChallengesForSet !== "function" || record.setId == null) return "unknown";
+    record.phase = "reconciling";
+    let fresh = null;
+    try {
+      const res = await observableReadToPromise(dao.getChallengesForSet(record.setId));
+      const list = res?.data?.challenges ?? res?.raw?.response?.challenges ?? null;
+      if (res?.success === true && Array.isArray(list)) {
+        fresh = list.find((entry) => String(entry?.id) === String(record.challengeId)) ?? null;
+      }
+    } catch {}
+    if (submissionStates.get(key) !== record) return "settled"; // EA answered meanwhile
+    if (!fresh) { record.phase = "unresolved"; return "unknown"; }
+    const after = readChallengeProgress(fresh);
+    const changed = Object.keys(record.before).some((field) => record.before[field] !== after[field]);
+    log("info", "[EA Data] Reconciled unresolved submission", { committed: changed });
+    record.phase = "unresolved";
+    if (!changed) return "unchanged";
+    // Changed progress is not attributable to this request: an earlier,
+    // acknowledged submission may have moved it while this object went
+    // stale. The record keeps blocking, and keeps its IDs, until EA answers
+    // the request itself (success consumes them, a rejection frees them) or
+    // the web app is reloaded.
+    record.progressMoved = true;
+    markInventoryUncertain(INVENTORY_SOURCES, "submit-progress-moved");
+    return "committed";
+  };
+
+  const readNativeSubmissionIds = (kind, challenge, args) => {
+    try {
+      if (kind === "points") return (Array.isArray(args[1]) ? args[1] : []).map(String);
+      return readSubmittedFieldItems(challenge).map((item) => String(item.id));
+    } catch { return []; }
+  };
+
+  const enterNativeSubmission = (kind, original, self, challenge, args, onSuccess) => {
+    const key = getSubmissionKey(challenge);
+    const ids = readNativeSubmissionIds(kind, challenge, args);
+    const state = submissionStates.get(key);
+    // A wrapper another script put over ours can call back into this guard
+    // while it is dispatching; that call is the same submission.
+    if (state?.dispatching) return original.call(self, challenge, ...args);
+    if (state && state.phase !== "unresolved") {
+      log("info", "[EA Data] Submission refused: another one for this challenge is pending",
+        { kind, pendingKind: state.kind, phase: state.phase, ageMs: Date.now() - state.startedAt });
+      return refusedSubmissionObservable("EA_SUBMIT_IN_FLIGHT");
+    }
+    if (kind === "squad" && !state && (pendingSquadSaves.get(key) ?? 0) > 0) {
+      log("info", "[EA Data] Submission refused: a squad save for this challenge is pending");
+      return refusedSubmissionObservable("EA_SUBMIT_SAVE_PENDING");
+    }
+    if (ids.some((id) => consumedSubmissionIds.has(id))) {
+      return refusedSubmissionObservable("EA_SUBMIT_ALREADY_COMMITTED");
+    }
+    if (state) {
+      // Reconciling never dispatches: whatever it finds, this action was
+      // decided against a stale view, so it ends with a refusal and the next
+      // action starts again from current challenge state.
+      const deferred = new EAObservable();
+      void reconcileSubmissionRecord(key, state).then((verdict) => {
+        const next = refusedSubmissionObservable(
+          verdict === "committed" ? "EA_SUBMIT_ALREADY_COMMITTED"
+            : verdict === "settled" ? "EA_SUBMIT_SETTLED" : "EA_SUBMIT_UNRESOLVED");
+        const owner = {};
+        next.observe(owner, (observer, result) => {
+          try { (observer || next)?.unobserve?.(owner); } catch {}
+          deferred.notify(result);
+        });
+      });
+      return deferred;
+    }
+    const record = {
+      phase: "in-flight", kind, ids, before: readChallengeProgress(challenge), context: getPriceActionContext(),
+      // EA's submitChallenge saves through this.saveChallenge, synchronously,
+      // before submitting; that one save is let through the save fence.
+      savePermit: kind === "squad",
+      setId: readNumeric(challenge?.setId), challengeId: readNumeric(challenge?.id), late: false,
+      startedAt: Date.now(), dispatching: true,
+    };
+    submissionStates.set(key, record);
+    let response;
+    try {
+      response = original.call(self, challenge, ...args);
+    } catch (error) {
+      submissionStates.delete(key);
+      throw error;
+    } finally {
+      record.savePermit = false;
+      record.dispatching = false;
+    }
+    const timer = setTimeout(() => {
+      if (submissionStates.get(key) !== record || record.phase !== "in-flight") return;
+      record.phase = "unresolved";
+      record.late = true;
+      markInventoryUncertain(INVENTORY_SOURCES, "submit-unresolved");
+    }, MUTATION_UNRESOLVED_AFTER_MS);
+    try {
+      const owner = {};
+      response?.observe?.(owner, (observer, result) => {
+        if (result?.success !== true && result?.success !== false && !result?.error) return;
+        try { (observer || response)?.unobserve?.(owner); } catch {}
+        clearTimeout(timer);
+        if (settleSubmissionRecord(key, record, result) === "ok") {
+          try { onSuccess?.(result); } catch {}
+        }
+      });
+    } catch {}
+    return response;
+  };
+
+  // Results of our own submissions, annotated for callers. Refusals and
+  // unresolved outcomes carry a user-facing message in `validation`.
+  const runGuardedSubmission = async (challenge, dispatch) => {
+    hookConceptPurchaseSubmission();
+    const startedAt = Date.now();
+    const res = await dispatch();
+    const refused = SUBMISSION_GUARD_CODES.has(String(res?.error ?? ""));
+    const kind = refused ? "refused" : res?.validation ? "blocked" : classifySbcOutcome(res);
+    log("debug", "[EA Data] Submission timing", { kind, ms: Date.now() - startedAt });
+    if (!res || typeof res !== "object") return res;
+    const out = { ...res, outcome: { phase: "submit", kind } };
+    if (refused) {
+      out.refused = true;
+      out.validation = { ok: false, code: res.error,
+        message: res.errorMessage || SUBMISSION_GUARD_MESSAGES[res.error] };
+    } else if (kind === "unresolved") {
+      out.unresolved = true;
+      out.validation = { ok: false, code: "EA_SUBMIT_UNRESOLVED",
+        message: SUBMISSION_GUARD_MESSAGES.EA_SUBMIT_UNRESOLVED };
+    }
+    return out;
   };
 
   // Final local validity, bound to the actual hydrated squad: no concepts,
@@ -11309,10 +12050,12 @@
       ? expectedItemIds.map((id) => ({ id: String(id), definitionId: null }))
       : verifiedApplyByChallenge.get(challenge) ?? null;
     if (expected) {
-      const identity = compareAppliedIdentity(expected, items);
+      const identity = compareAppliedIdentity(expected, items, { strict: true });
       if (!identity.ok) {
-        return { ok: false, code: "EA_SUBMIT_SQUAD_MISMATCH", missing: identity.missing,
-          message: `${identity.missing.length} applied player(s) are no longer in the squad.` };
+        return { ok: false, code: "EA_SUBMIT_SQUAD_MISMATCH", missing: identity.missing, extra: identity.extra,
+          message: identity.missing.length
+            ? `${identity.missing.length} applied player(s) are no longer in the squad.`
+            : `${identity.extra.length} player(s) in the squad were not part of the verified apply.` };
       }
     }
     let canSubmit = null;
@@ -11366,7 +12109,7 @@
     }
     const chemistryEnabled = Boolean(services?.Chemistry?.isFeatureEnabled?.());
     let submittedItems = [];
-    const result = await sbcApiCall(
+    const result = await runGuardedSubmission(challenge, () => sbcApiCall(
       "submitChallenge",
       () => {
         // Validate after queue pacing and immediately before dispatch: the
@@ -11387,7 +12130,7 @@
         }
         // EA removes field items by pile and may reset the squad after submit.
         submittedItems = readSubmittedFieldItems(challenge);
-        return observableToPromise(
+        return observableMutationToPromise(
           services.SBC.submitChallenge(
             challenge,
             setEntity,
@@ -11399,15 +12142,13 @@
         );
       },
       { minGapMs: SBC_AUTOMATION_SUBMIT_MIN_GAP_MS, maxAttempts: 1 },
-    );
+    ));
     if (result?.success === true) {
       if (isPriceActionContextCurrent(purchaseContext)) {
-        removeSubmittedEaItems(submittedItems);
+        evictConfirmedEaItems(submittedItems.map((item) => item?.id), "submit");
         forgetRecentConceptPurchaseItems(submittedItems);
-        clearPlayersSnapshotCache({
-          clearWarmLookup: true,
-          bumpRevision: true,
-        });
+      } else {
+        clearPlayersSnapshotCache({ clearWarmLookup: true, bumpRevision: true });
       }
       try { await callPurchaseReceiptBridge({ action: "complete", contextKey: purchaseContext.key,
         ownerIds: purchaseOwnerIds, before: purchaseCompletionBefore }); }
@@ -13047,6 +13788,9 @@
             setStatus(`${progressLabel} Submitting...`);
             const usedIds = readSubmittedFieldItems(challengeEntity).map((item) => String(item.id));
             const submitRes = await submitSbcChallenge(challengeEntity, { purchaseOwnerId: sol.conceptPurchaseOwnerId });
+            if (!submitRes?.success && (submitRes?.unresolved || submitRes?.refused)) {
+              throw new Error(`Submit stopped: ${submitRes.validation.message}`);
+            }
             if (!submitRes?.success) {
               const statusNum =
                 parseStatusNumber(submitRes?.status) ??
@@ -17433,6 +18177,9 @@
                   : `(${i + 1}/${batchEntries.length}) Submitting ${challengeName}...`,
               );
               const submitRes = await submitSbcChallenge(challengeEntity, { purchaseOwnerId: entry.conceptPurchaseOwnerId });
+              if (!submitRes?.success && (submitRes?.unresolved || submitRes?.refused)) {
+                throw new Error(`Submit stopped for ${challengeName}: ${submitRes.validation.message}`);
+              }
               if (!submitRes?.success) {
                 const statusNum =
                   parseStatusNumber(submitRes?.status) ??
@@ -21853,27 +22600,11 @@
         const statusNum =
           parseStatusNumber(submitResult?.status) ??
           parseStatusNumber(submitResult?.error);
+        // A 403 is a definitive refusal; resubmitting the same squad is a
+        // replay, so it is reported instead (spec v3 P1-2).
         if (!submitResult?.success && statusNum === 403) {
-          notifyPhase("refreshing", `Refreshing ${challengeName}...`);
-          await delayMs(jitterMs(900, 0.25));
-          try {
-            const loaded = await loadChallenge(hydratedChallenge, true, {
-              force: true,
-            });
-            if (loaded?.data?.squad) {
-              try {
-                hydratedChallenge.squad = loaded.data.squad;
-              } catch {}
-            }
-          } catch {}
-          refreshSubmissionChallengeState();
-          notifyPhase("submitting", `Submitting ${challengeName}...`);
-          submitResult = await submitSbcChallenge(hydratedChallenge, { purchaseOwnerId: plannedSubmission.conceptPurchaseOwnerId });
-          log("debug", "[EA Data] Sequence submit retry result", {
-            ...getSubmissionSquadDiagnostics(),
-            success: Boolean(submitResult?.success),
-            status: submitResult?.status ?? null,
-            error: submitResult?.error ?? null,
+          log("info", "[EA Data] Sequence submit refused with 403; not resubmitting", {
+            challengeId: hydratedChallenge?.id ?? null,
           });
         }
       } catch (error) {
@@ -21909,7 +22640,10 @@
         );
         return {
           status: "failed",
-          code: "SUBMIT_FAILED",
+          // An unresolved submit may have committed; the guard holds the
+          // challenge until EA's progress settles it (spec v3 P1-2).
+          code: submitResult?.unresolved ? "SUBMIT_UNRESOLVED"
+            : submitResult?.refused ? "SUBMIT_REFUSED" : "SUBMIT_FAILED",
           message: `${challengeName} ${reason}`,
           failureContext: makeFailureContext({
             source: "submit",
@@ -34984,17 +35718,37 @@
   };
 
   const submitPointsBatch = async (challenge, set, ids) => {
+    const context = getPriceActionContext();
     const started = await ensurePointsChallengeStarted(challenge);
     if (!started.ok) return started;
-    const response = await sbcApiCall("points.submit", () =>
-      observableReadToPromise(services.SBC.submitOneClickChallenge(challenge, set, ids.map(Number))));
+    const response = await runGuardedSubmission(challenge, () => sbcApiCall("points.submit", () => {
+      // Checked after queue pacing, immediately before dispatch.
+      if (!isPriceActionContextCurrent(context)) {
+        return { success: false, status: null, data: null, error: "EA_SUBMIT_CONTEXT_CHANGED",
+          validation: { ok: false, code: "EA_SUBMIT_CONTEXT_CHANGED",
+            message: "The account or session changed before submission." } };
+      }
+      return observableMutationToPromise(services.SBC.submitOneClickChallenge(challenge, set, ids.map(Number)));
+    }));
     if (!response?.success) {
       const conflicts = response?.data?.itemViolations ?? response?.raw?.data?.itemViolations ?? [];
-      const reason = conflicts.length
-        ? `${conflicts.reduce((sum, entry) => sum + (entry?.itemIds?.length ?? 0), 0)} player(s) are in other squads.`
-        : `Submit failed (${response?.status ?? response?.error ?? "no response"}).`;
-      return { ok: false, reason };
+      const reason = response?.validation?.message
+        ? response.validation.message
+        : conflicts.length
+            ? `${conflicts.reduce((sum, entry) => sum + (entry?.itemIds?.length ?? 0), 0)} player(s) are in other squads.`
+          : `Submit failed (${response?.status ?? response?.error ?? "no response"}).`;
+      return { ok: false, reason, unresolved: Boolean(response?.unresolved), outcome: response?.outcome ?? null };
     }
+    if (isSparsePointsAcknowledgement(response)) {
+      markInventoryUncertain(INVENTORY_SOURCES, "points-unconfirmed");
+      return { ok: false, unresolved: true, reason: SUBMISSION_GUARD_MESSAGES.EA_SUBMIT_UNCONFIRMED,
+        outcome: { phase: "submit", kind: "unresolved" } };
+    }
+    // EA files storage items found by the points search in its club index and
+    // does not remove them after a One-Click submit. The IDs belong to the
+    // repository of the context that submitted them.
+    if (isPriceActionContextCurrent(context)) evictConfirmedEaItems(ids, "points-submit");
+    else markInventoryUncertain(INVENTORY_SOURCES, "points-submit");
     return { ok: true, data: response.data ?? null };
   };
 
@@ -35386,6 +36140,7 @@
     const startedAt = Date.now();
     const maxWaitMs = 30000;
     sbcHookPollingIntervalId = setInterval(() => {
+      const submitReady = hookConceptPurchaseSubmission();
       const pointsReady = hookPointsWorkAreaController();
       const panelReady = hookSbcChallengePanel();
       const overviewReady = hookSbcOverviewPanel();
@@ -35413,6 +36168,7 @@
         return;
       }
       if (
+        submitReady &&
         panelReady &&
         pointsReady &&
         overviewReady &&

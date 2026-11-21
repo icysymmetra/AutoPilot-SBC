@@ -230,7 +230,11 @@ test('points batches are submitted by item ID and squad conflicts are reported',
     submitOneClickChallenge: (challenge, set, ids) => { sent.push([challenge.id, set.id, ids]); return response; },
     initiateOneClickChallenge: challenge => { started.push(challenge.id); return { success: true }; },
   } };
-  const globals = { sbcApiCall: async (_, fn) => fn(), observableReadToPromise: async value => value, services };
+  const globals = { sbcApiCall: async (_, fn) => fn(), observableReadToPromise: async value => value, services,
+    observableMutationToPromise: async value => value, runGuardedSubmission: async (_, dispatch) => dispatch(),
+    evictConfirmedEaItems() {}, getPriceActionContext: () => ({ key: 'k', epoch: 1 }),
+    isPriceActionContextCurrent: () => true,
+    isSparsePointsAcknowledgement: () => false }; // tested in the EA-native harness
   globals.ensurePointsChallengeStarted = load('ensurePointsChallengeStarted', globals);
   const submit = load('submitPointsBatch', globals);
   assert.deepEqual(JSON.parse(JSON.stringify(await submit({ id: 5 }, { id: 9 }, ['11', '12']))), { ok: true, data: { challengeCompleted: true } });
@@ -269,7 +273,11 @@ test('a not-started points challenge is started before submitting, as EA does', 
     initiateOneClickChallenge: challenge => { calls.push(['start', challenge.id]); return startResult; },
     submitOneClickChallenge: (challenge, set, ids) => { calls.push(['submit', challenge.id]); return { success: true, data: {} }; },
   } };
-  const globals = { sbcApiCall: async (_, fn) => fn(), observableReadToPromise: async value => value, services };
+  const globals = { sbcApiCall: async (_, fn) => fn(), observableReadToPromise: async value => value, services,
+    observableMutationToPromise: async value => value, runGuardedSubmission: async (_, dispatch) => dispatch(),
+    evictConfirmedEaItems() {}, getPriceActionContext: () => ({ key: 'k', epoch: 1 }),
+    isPriceActionContextCurrent: () => true,
+    isSparsePointsAcknowledgement: () => false }; // tested in the EA-native harness
   globals.ensurePointsChallengeStarted = load('ensurePointsChallengeStarted', globals);
   const submit = load('submitPointsBatch', globals);
   await submit({ id: 7, hasNotStarted: () => true }, { id: 1 }, ['3']);

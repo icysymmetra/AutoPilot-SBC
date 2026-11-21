@@ -48,11 +48,16 @@ const assert = require('node:assert/strict');
     region=region.replace('const CONCEPT_MARKET_MIN_GAP_MS = 3000','const CONCEPT_MARKET_MIN_GAP_MS = 0')
       .replace('const CONCEPT_BID_TIMEOUT_MS = 12000','const CONCEPT_BID_TIMEOUT_MS = 60')
       .replace(extract('refreshCurrentChallengeAfterConceptBuy'),'const refreshCurrentChallengeAfterConceptBuy = async () => {};');
-    const helpers=['readNumeric','formatCoins','getAuctionBuyNowPrice','getPricePlatform','getPriceActionContext',
+    const helpers=['readNumeric','formatCoins','getAuctionBuyNowPrice','getPricePlatform','readUtasSessionFingerprint','getPriceActionContext',
       'isPriceActionContextCurrent','sanitizeDisplayText','escapeHtml','isPlainObject','unwrapObservablePayload',
-      'resolveItemPileEnum','callPurchaseReceiptBridge'].map(extract).join('\n');
+      'resolveItemPileEnum','callPurchaseReceiptBridge',
+      // The native submit guard that hookConceptPurchaseSubmission installs.
+      'parseStatusNumber','readSbcOutcomeMessage','readSbcOutcomeViolations','classifySbcOutcome','MUTATION_UNRESOLVED_AFTER_MS',
+      'submissionStates','consumedSubmissionIds','getSubmissionKey','readChallengeProgress','SUBMISSION_GUARD_MESSAGES',
+      'refusedSubmissionObservable','normalizeNativeSubmitResult','recordCommittedSubmission','settleSubmissionRecord',
+      'reconcileSubmissionRecord','readNativeSubmissionIds','pendingSquadSaves','hookedSbcServices','saveFence','isSparsePointsAcknowledgement','enterNativeSubmission'].map(extract).join('\n');
     await page.evaluate(`(() => {
-      let priceActionPersona=null,priceActionKey=null,priceActionEpoch=0,currentChallenge=null;
+      let priceActionPersona=null,priceActionKey=null,priceActionEpoch=0,priceActionSession=null,currentChallenge=null;
       const PURCHASE_BRIDGE_REQUEST='EA_DATA_PURCHASE_RECEIPT_REQUEST', SOLVER_BRIDGE_SOURCE='ea-data-bridge';
       const purchaseBridgeRequests=new Map();
       window.addEventListener('message',event=>{
@@ -108,6 +113,7 @@ const assert = require('node:assert/strict');
       const readCachedPlayerPrice=id=>api.quotes[id] || null;
       const showToast=toast=>api.toasts.push(toast),log=()=>{};
       const clearPlayersSnapshotCache=()=>{},rememberRecentConceptPurchaseDefinition=()=>{};
+      const markInventoryUncertain=()=>{},evictConfirmedEaItems=()=>{},INVENTORY_SOURCES=[],readSubmittedFieldItems=()=>[];
       const toPlainPlayer=(item,options)=>({...item,...options});
       const resolvePositionNameForSolver=()=>null;
       ${helpers}

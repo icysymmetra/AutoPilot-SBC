@@ -7,7 +7,7 @@ import { planCostBreakdown } from '../solver/cost-policy.js';
 
 // Dependencies of ensureRawInventorySource beyond the ones each test controls.
 const rawSeam = (overrides = {}) => ({
-  inventoryFreshness: { clubCompleteContext: null, completeContext: {}, uncertain: new Set(), generation: {} },
+  inventoryFreshness: { clubCompleteContext: null, completeContext: {}, uncertain: new Set(), generation: {}, taint: {} },
   nonClubPiles: () => new Set(),
   getPriceActionContext: () => ({ key: 'user', epoch: 1 }),
   isPriceActionContextCurrent: () => true,

@@ -1,0 +1,104 @@
+{
+  "ids": [
+    "concept:199641",
+    "concept:277869",
+    "concept:256261",
+    "concept:198032",
+    "concept:258371",
+    "concept:273018",
+    "concept:207410",
+    "concept:258601",
+    "concept:242530",
+    "concept:225539",
+    "concept:254796"
+  ],
+  "cost": 7150,
+  "rules": [
+    {
+      "type": "players_in_squad",
+      "key": -1,
+      "op": "exact",
+      "count": 11,
+      "target": 11,
+      "values": [
+        11
+      ]
+    },
+    {
+      "type": "team_rating",
+      "op": "min",
+      "count": 80,
+      "target": 80,
+      "values": [
+        80
+      ]
+    },
+    {
+      "type": "chemistry_points",
+      "op": "min",
+      "count": 33
+    },
+    {
+      "type": "same_club_count",
+      "op": "max",
+      "count": 2
+    }
+  ],
+  "slots": [
+    {
+      "index": 0,
+      "positionName": "GK",
+      "isEditable": true
+    },
+    {
+      "index": 1,
+      "positionName": "LB",
+      "isEditable": true
+    },
+    {
+      "index": 2,
+      "positionName": "CB",
+      "isEditable": true
+    },
+    {
+      "index": 3,
+      "positionName": "CB",
+      "isEditable": true
+    },
+    {
+      "index": 4,
+      "positionName": "RB",
+      "isEditable": true
+    },
+    {
+      "index": 5,
+      "positionName": "CM",
+      "isEditable": true
+    },
+    {
+      "index": 6,
+      "positionName": "CM",
+      "isEditable": true
+    },
+    {
+      "index": 7,
+      "positionName": "CM",
+      "isEditable": true
+    },
+    {
+      "index": 8,
+      "positionName": "LW",
+      "isEditable": true
+    },
+    {
+      "index": 9,
+      "positionName": "ST",
+      "isEditable": true
+    },
+    {
+      "index": 10,
+      "positionName": "RW",
+      "isEditable": true
+    }
+  ]
+}

@@ -30,6 +30,33 @@ test('concept allowance defaults to ten and preserves a saved zero independently
   assert.equal(context.normalizeSolverSettingsInput({ conceptPriceAllowancePercent: 101 }).conceptPriceAllowancePercent, 100);
 });
 
+test('points surplus value defaults to fifty and clamps saved values', () => {
+  const resolve = global => context.resolveSolverSettingsFromPreferences({ global: { solver: global } });
+  assert.equal(resolve({}).pointsSurplusValuePercent, 50);
+  assert.equal(resolve({ pointsSurplusValuePercent: 0 }).pointsSurplusValuePercent, 0);
+  const normalized = context.normalizePreferences({ global: { solver: { pointsSurplusValuePercent: 30 } } });
+  assert.equal(normalized.global.solver.pointsSurplusValuePercent, 30);
+  assert.equal(context.normalizeSolverSettingsInput({ pointsSurplusValuePercent: 150 }).pointsSurplusValuePercent, 100);
+});
+
+test('buy-instead margin defaults to 5000 coins and clamps saved values', () => {
+  const resolve = global => context.resolveSolverSettingsFromPreferences({ global: { solver: global } });
+  assert.equal(resolve({}).conceptSwapMinSaving, 5000);
+  assert.equal(resolve({ conceptSwapMinSaving: 0 }).conceptSwapMinSaving, 0);
+  const normalized = context.normalizePreferences({ global: { solver: { conceptSwapMinSaving: 12000 } } });
+  assert.equal(normalized.global.solver.conceptSwapMinSaving, 12000);
+  assert.equal(context.normalizeSolverSettingsInput({ conceptSwapMinSaving: -5 }).conceptSwapMinSaving, 0);
+});
+
+test('protecting valuable cards is off by default and survives a save', () => {
+  const resolve = global => context.resolveSolverSettingsFromPreferences({ global: { solver: global } });
+  assert.equal(resolve({}).preserveValuableCards, false);
+  assert.equal(resolve({ preserveValuableCards: true }).preserveValuableCards, true);
+  const normalized = context.normalizePreferences({ global: { solver: { preserveValuableCards: true } } });
+  assert.equal(normalized.global.solver.preserveValuableCards, true);
+  assert.equal(context.normalizeSolverSettingsInput({ preserveValuableCards: 'yes' }).preserveValuableCards, false);
+});
+
 test('all seven toggles honor global, challenge and session settings, including explicit false', () => {
   assert.equal(context.SOLVER_TOGGLE_FIELDS.length, 7);
   for (const field of context.SOLVER_TOGGLE_FIELDS) {

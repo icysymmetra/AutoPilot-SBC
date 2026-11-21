@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "gameYear": 27,
+  "capturedAt": "2026-11-08T22:31:29.342023+00:00",
+  "scope": "Frozen public R2 data. Owned inventories and SBCs are constructed. No network is needed to run tests.",
+  "baselineSourceHashes": {
+    "page/ea-data-bridge.js": "7213a20559994e4eeb431ba2fed19871703b68d8c2c2e026abb7fd86e6b5f3e4",
+    "page/futgg-prices.js": "1a4fc0dc269acab417ee92caaa1615e1342035a9cec7d424e744d17490e57fdb",
+    "solver/solver.js": "dc788587b49a396126f71da27247bf592d7128b5cf950a0c0d3b7dc750f36c92",
+    "solver/chemistry.js": "56032a535fa5f2f5a150054ef53126e6e3678498cb8522419f4dea9391bcf3c1",
+    "solver/constraint-compiler.js": "ea47c91d960c510667f7dbf56b4724f445d58c5cba0b39740c615313c5a4d656",
+    "solver/exact-planner.js": "a354d815a855a7a9d383fd33b7c4e532ef47c7949ba07b46e0730a7bf7b869c0",
+    "solver/concept-players.js": "cfdaa30f53a21e0495899f57640610848553330ac41ff954b3ed174715e838b5"
+  },
+  "files": [
+    {
+      "file": "r2/manifest.json",
+      "bytes": 1070,
+      "sha256": "da53e96ea45a3c67de3e7162559acd20b253f9c15d45585eba708acad03011bc",
+      "origin": {
+        "url": "https://r2.fut.gg/27/manifest.json",
+        "capturedAt": "2026-11-08T22:31:29.342023+00:00",
+        "sourceSha256": "da53e96ea45a3c67de3e7162559acd20b253f9c15d45585eba708acad03011bc"
+      }
+    },
+    {
+      "file": "r2/player-prices-index.json",
+      "bytes": 50129,
+      "sha256": "9446345584d62bc02d431e4cb10cf8d70ac8f1b3d40abc587cf3d0562f16d51e",
+      "origin": {
+        "url": "https://r2.fut.gg/27/player-prices-index.v1.6cb8479e.json",
+        "capturedAt": "2026-11-08T22:31:29.342023+00:00",
+        "sourceSha256": "9446345584d62bc02d431e4cb10cf8d70ac8f1b3d40abc587cf3d0562f16d51e"
+      }
+    },
+    {
+      "file": "r2/player-prices-ps5-dyn.json",
+      "bytes": 131017,
+      "sha256": "548480509bc1b305914751b2385572483ceb547c84703858ae545e0f44315047",
+      "origin": {
+        "url": "https://r2.fut.gg/27/player-prices-ps5-dyn.v1.48ed2676.json",
+        "capturedAt": "2026-11-08T22:31:29.342023+00:00",
+        "sourceSha256": "548480509bc1b305914751b2385572483ceb547c84703858ae545e0f44315047"
+      }
+    },
+    {
+      "file": "r2/player-prices-pc-dyn.json",
+      "bytes": 130997,
+      "sha256": "639c8ece0fad71049fc8e7729bd92837bee1b0265e64a9c005992a6a2477c699",
+      "origin": {
+        "url": "https://r2.fut.gg/27/player-prices-pc-dyn.v1.04eeb2e0.json",
+        "capturedAt": "2026-11-08T22:31:29.342023+00:00",
+        "sourceSha256": "639c8ece0fad71049fc8e7729bd92837bee1b0265e64a9c005992a6a2477c699"
+      }
+    },
+    {
+      "file": "r2/streamlined-pool.json",
+      "bytes": 535591,
+      "sha256": "a10e7e3063a81c8911260a8d60ad455b82b9238387bca26693a5ed89c9c5ff87",
+      "origin": {
+        "url": "https://r2.fut.gg/27/streamlined-pool.v1.4417e300.json",
+        "capturedAt": "2026-11-08T22:31:29.342023+00:00",
+        "sourceSha256": "a10e7e3063a81c8911260a8d60ad455b82b9238387bca26693a5ed89c9c5ff87"
+      }
+    },
+    {
+      "file": "r2/rarity-labels.json",
+      "bytes": 1828,
+      "sha256": "ab51b07362f8595a6ef5897ed2eac0faf84bc8ba28afaa9d3b59e9a35f4439d0",
+      "origin": {
+        "file": "inputs/fc-core-data.json",
+        "sourceSha256": "8116495960153af0692e1bb51a0149173ef758c4cce0b0956df5e9e15d886e8e"
+      }
+    },
+    {
+      "file": "cases/minimal-diversity.json",
+      "bytes": 18533,
+      "sha256": "c4dc437d5ff60d2c1b9aef8bf5860426332b23027775f12c60f0f7f16e322ef9",
+      "origin": {
+        "file": "minimal-feasible-failure.input.json",
+        "sourceSha256": "c4dc437d5ff60d2c1b9aef8bf5860426332b23027775f12c60f0f7f16e322ef9"
+      }
+    },
+    {
+      "file": "cases/chemistry-order.json",
+      "bytes": 610462,
+      "sha256": "55c7b811ac871c7ca03200cbab6f939fa679adac8f2e2dd7779374791ef830aa",
+      "origin": {
+        "file": "runs/chem-league13-generation-structured.input.json",
+        "sourceSha256": "55c7b811ac871c7ca03200cbab6f939fa679adac8f2e2dd7779374791ef830aa"
+      }
+    },
+    {
+      "file": "cases/chemistry-witness.json",
+      "bytes": 1698,
+      "sha256": "aea7e73906134198ee5a61a1ae24b355422fdbfa78e547c5abf06977336d38cd",
+      "origin": {
+        "file": "cheap-chemistry-witness.json",
+        "sourceSha256": "aea7e73906134198ee5a61a1ae24b355422fdbfa78e547c5abf06977336d38cd"
+      }
+    },
+    {
+      "file": "cases/partial-cost.json",
+      "bytes": 17403,
+      "sha256": "102d2e8aa18ed743327f49c7514ca66dea1477e98b72eab47d7e95b509fcb71b",
+      "origin": {
+        "file": "followup-runs/varied-oracle-completion-8.input.json",
+        "sourceSha256": "102d2e8aa18ed743327f49c7514ca66dea1477e98b72eab47d7e95b509fcb71b"
+      }
+    },
+    {
+      "file": "cases/alternate-primary.json",
+      "bytes": 11441,
+      "sha256": "bc9b3661dcaa0a43722e4a41e5e92daab4e4cff3887fe0860cc6dd36ba2bdddd",
+      "origin": {
+        "file": "followup-runs/alternate-position-r2-only.input.json",
+        "sourceSha256": "bc9b3661dcaa0a43722e4a41e5e92daab4e4cff3887fe0860cc6dd36ba2bdddd"
+      }
+    },
+    {
+      "file": "cases/alternate-enriched.json",
+      "bytes": 11448,
+      "sha256": "10b35fa538d39aea4ce25c291afededc496632161e694175ca47aa424a47eb8c",
+      "origin": {
+        "file": "followup-runs/alternate-position-enriched.input.json",
+        "sourceSha256": "10b35fa538d39aea4ce25c291afededc496632161e694175ca47aa424a47eb8c"
+      }
+    },
+    {
+      "file": "cases/real-oracles.json",
+      "bytes": 421182,
+      "sha256": "b9132a24d9fdb3a79cee1ad8ae445d0937973654260cb015e0e282031b847135",
+      "origin": {
+        "description": "24 real-price constructed cases; independently enumerate again in tests."
+      }
+    },
+    {
+      "file": "native-rarity-counter.json",
+      "bytes": 576,
+      "sha256": "b67f82967f28d551c96c2f0cc866dd032a67fc3d4542b672bd4a438c9e99dff4",
+      "origin": {
+        "file": "EA compiled_2.js",
+        "build": 11414
+      }
+    }
+  ]
+}

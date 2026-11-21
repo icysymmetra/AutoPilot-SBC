@@ -6,6 +6,7 @@ Thumbs.db
 *.swp
 *.mjs
 !tests/*.mjs
+!tests/experimental/*.mjs
 !solver/*.test.mjs
 .vscode/
 .idea/

@@ -52,7 +52,7 @@
     const $ = selector => root.querySelector(selector);
     const all = selector => [...root.querySelectorAll(selector)];
     const dirty = () => comparable(saved) !== comparable(state.draft);
-    const fieldKeys = [...api.fields.map(f=>f.key),'ratingRange','allowedCardBuckets','conceptPriceAllowancePercent',...Object.values(paths)];
+    const fieldKeys = [...api.fields.map(f=>f.key),'ratingRange','allowedCardBuckets','conceptPriceAllowancePercent','pointsSurplusValuePercent','conceptSwapMinSaving','preserveValuableCards',...Object.values(paths)];
     const changeCount = () => fieldKeys.filter(k=>JSON.stringify(saved[k])!==JSON.stringify(state.draft[k])).length;
     const countExcluded = () => Object.values(paths).reduce((sum,path)=>sum+state.draft[path].length,0);
     const controls = window.AutopilotSettingsControls({state,spec,escape,icon});
@@ -98,8 +98,11 @@
       const cardPanel=$('.card-zone')?.parentElement;
       if(cardPanel){
         const buyer=document.createElement('section');buyer.className='preference-zone';
-        buyer.innerHTML=`<h2>Concept buying</h2><label class="setting-row"><span class="setting-copy"><span class="setting-name">Price allowance</span><span class="setting-summary">Buy at or below the displayed reference plus this percentage. Manual maxima take precedence. Use 0 for no extra allowance.</span></span><input type="number" min="0" max="100" step="1" value="${state.draft.conceptPriceAllowancePercent??10}" data-concept-global-allowance aria-label="Global concept price allowance percent" style="width:76px"></label>`;
+        buyer.innerHTML=`<h2>Concept buying</h2><label class="setting-row"><span class="setting-copy"><span class="setting-name">Price allowance</span><span class="setting-summary">Buy at or below the displayed reference plus this percentage. Manual maxima take precedence. Use 0 for no extra allowance.</span></span><input type="number" min="0" max="100" step="1" value="${state.draft.conceptPriceAllowancePercent??10}" data-concept-global-allowance aria-label="Global concept price allowance percent" style="width:76px"></label><label class="setting-row"><span class="setting-copy"><span class="setting-name">Protect valuable cards</span><span class="setting-summary">Off: your own cards are always used first and only missing players are bought. On: cards worth more than cheap replacements are kept, and buying is preferred when it saves enough coins in card value.</span></span><input type="checkbox" ${state.draft.preserveValuableCards===true?'checked':''} data-concept-preserve-cards aria-label="Protect valuable cards"></label><label class="setting-row" data-concept-swap-row ${state.draft.preserveValuableCards===true?'':'hidden'}><span class="setting-copy"><span class="setting-name">Minimum saving to buy instead</span><span class="setting-summary">Only replace your own cards with bought ones when it saves at least this many coins in card value. Use 0 to never swap a ready squad. Default 5,000.</span></span><input type="number" min="0" max="10000000" step="500" value="${state.draft.conceptSwapMinSaving??5000}" data-concept-swap-saving aria-label="Minimum coin saving to buy instead" style="width:96px"></label>`;
         cardPanel.append(buyer);
+        const points=document.createElement('section');points.className='preference-zone';
+        points.innerHTML=`<h2>Points SBCs</h2><label class="setting-row"><span class="setting-copy"><span class="setting-name">Surplus card value</span><span class="setting-summary">How much an untradeable card at the market's minimum price (golds 81 and below, bronze, silver) is worth when choosing what to spend, as a share of that price. Lower spends them sooner. Default 50.</span></span><input type="number" min="0" max="100" step="5" value="${state.draft.pointsSurplusValuePercent??50}" data-points-surplus aria-label="Surplus card value percent" style="width:76px"></label>`;
+        cardPanel.append(points);
       }
       $('.page-scroll').scrollTop=scroll;
       update();
@@ -128,7 +131,7 @@
       all('[data-action="save"],[data-action="undo"]').forEach(b=>b.disabled=busy||loading||(!dirty()&&!pending));
       all('[data-action="clear-exclusions"],[data-remove]').forEach(b=>b.disabled=busy||loading||(!b.dataset.remove&&!state.draft[paths[state.exclusionType]].length));
       $('[data-action="reset"]').disabled=busy||loading;
-      all('[data-key],[data-rating-preset],[data-rating-handle],[data-exclusion],[data-concept-global-allowance]').forEach(input=>input.disabled=busy||loading);
+      all('[data-key],[data-rating-preset],[data-rating-handle],[data-exclusion],[data-concept-global-allowance],[data-points-surplus],[data-concept-swap-saving],[data-concept-preserve-cards]').forEach(input=>input.disabled=busy||loading);
       const count=$('.nav-count');if(count)count.textContent=countExcluded();
       all('[data-exclusion-tab]').forEach(b=>b.querySelector('span').textContent=state.draft[paths[b.dataset.exclusionTab]].length);
     }
@@ -201,6 +204,9 @@
     });
     on(root,'change',event=>{
       const input=event.target;if(busy||loading)return;
+      if(input.hasAttribute('data-concept-preserve-cards')){state.draft.preserveValuableCards=input.checked;const row=root.querySelector('[data-concept-swap-row]');if(row)row.hidden=!input.checked;}
+      if(input.hasAttribute('data-concept-swap-saving'))state.draft.conceptSwapMinSaving=Number.isFinite(input.valueAsNumber)?Math.max(0,Math.min(10000000,Math.round(input.valueAsNumber))):5000;
+      if(input.hasAttribute('data-points-surplus'))state.draft.pointsSurplusValuePercent=Number.isFinite(input.valueAsNumber)?Math.max(0,Math.min(100,Math.round(input.valueAsNumber))):50;
       if(input.hasAttribute('data-concept-global-allowance'))state.draft.conceptPriceAllowancePercent=Number.isFinite(input.valueAsNumber)?Math.max(0,Math.min(100,Math.round(input.valueAsNumber))):10;
       if(input.dataset.key)state.draft[input.dataset.key]=input.checked;
       if(input.dataset.quality){const keys=new Set(state.draft.allowedCardBuckets);qualityKeys(input.dataset.quality).forEach(k=>input.checked?keys.add(k):keys.delete(k));if(!keys.size){input.checked=true;return;}state.draft.allowedCardBuckets=[...keys];}

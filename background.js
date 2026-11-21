@@ -29,9 +29,11 @@ import {
   buildSolverContext,
   solveSquad,
   validateSquad,
+  classifySolverContext,
 } from "./solver/solver.js?v=2026-02-22d";
 import { solvePointsChallenge } from "./solver/points-solver.js";
 import { createFutggPriceClient } from "./page/futgg-prices.js";
+import { boundCatalogueResponse } from "./page/futgg-catalogue.js";
 import { createConceptPurchaseJournal } from "./page/concept-purchase-journal.js";
 const purchaseJournal = createConceptPurchaseJournal({ storage: {
   async get(key) { return (await chrome.storage.local.get(key))[key]; },
@@ -320,6 +322,25 @@ const fetchFutPlayersPage = async ({
 };
 
 const handleFutPlayersRequest = (message, sendResponse) => {
+  if (message?.payload?.operation === "catalogue") {
+    const input = message.payload;
+    futggPriceClient.queryCatalogue({
+      platform: input.platform,
+      requirementsNormalized: Array.isArray(input.requirementsNormalized) ? input.requirementsNormalized.slice(0, 100) : [],
+      squadSlots: Array.isArray(input.squadSlots) ? input.squadSlots.slice(0, 11) : [],
+      ownedDefinitionIds: Array.isArray(input.ownedDefinitionIds) ? input.ownedDefinitionIds.slice(0, 30000) : [],
+      filters: input.filters && typeof input.filters === "object" ? input.filters : {},
+      limit: input.limit,
+      eligibilityOperation: input.eligibilityOperation,
+      cachedDefinitionIds: Array.isArray(input.cachedDefinitionIds) ? input.cachedDefinitionIds.slice(0, 1500) : [],
+    }).then(data => sendResponse({ ok: true, data: boundCatalogueResponse({ ...data, solverFamily: classifySolverContext({
+      requirementsNormalized: Array.isArray(input.requirementsNormalized) ? input.requirementsNormalized.slice(0, 100) : [],
+      squadSlots: Array.isArray(input.squadSlots) ? input.squadSlots.slice(0, 11) : [],
+      filters: input.filters && typeof input.filters === 'object' ? input.filters : {},
+      requiredPlayers: input.requiredPlayers, eligibilityOperation: input.eligibilityOperation }) }) })).catch(error => sendResponse({ ok: false,
+      error: { code: "R2_CATALOGUE_FAILED", message: error?.message || "Catalogue unavailable" } }));
+    return;
+  }
   const requestId = message?.payload?.requestId ?? null;
   const params = normalizeFutPlayersRequest(message?.payload ?? {});
   console.log("[EA Data] FUT.GG players request received", {

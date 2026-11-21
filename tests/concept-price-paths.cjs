@@ -1,12 +1,12 @@
 const COVERAGE = ['CONCEPT_COVERAGE_RESERVE_MAX', 'CONCEPT_POSITION_RESERVE', 'toValueList',
-  'buildConceptCoverageProfiles', 'selectConceptCandidatesWithCoverage'];
+  'readRequirementNumber', 'buildConceptCoverageProfiles', 'selectConceptCandidatesWithCoverage'];
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const vm = require('node:vm');
 const source = readFileSync('page/ea-data-bridge.js', 'utf8');
 function load(names, globals = {}) {
-  const context = vm.createContext({ Map, Set, Date, console: { log() {} }, ...globals });
+  const context = vm.createContext({ Map, Set, Date, setTimeout, clearTimeout, console: { log() {} }, ...globals });
   for (const name of names) {
     const start = source.indexOf(`  const ${name} =`);
     assert.ok(start >= 0, name);
@@ -31,7 +31,7 @@ test('special fast solve enriches all identities before sorting and limiting, an
     'summarizeConceptPriceSelection', 'attachConceptDiagnostics', 'buildConceptRetryDiagnostics',
     'solveWithConceptFallback'], {
     callSolveBridge: async () => ({ solutions: [], stats: { scopeAnalysis: { conceptSearchEligible: true } } }),
-    fetchFutggCheapConceptCandidatesForSolve: async () => ({ candidates, diagnostics: {} }),
+    fetchR2ConceptCandidatesForSolve: async () => ({ candidates, diagnostics: {} }),
     attachPriceMetaToConceptCandidates: async list => {
       enrichCalls++;
       assert.equal(list.length, 241, 'Enrichment precedes the 240-candidate cap');
@@ -61,7 +61,7 @@ test('an unavailable fast-path feed still permits honestly unpriced concept expl
     'summarizeConceptPriceSelection', 'attachConceptDiagnostics', 'buildConceptRetryDiagnostics',
     'solveWithConceptFallback'], {
     callSolveBridge: async () => ({ solutions: [], stats: { scopeAnalysis: { conceptSearchEligible: true } } }),
-    fetchFutggCheapConceptCandidatesForSolve: async () => ({ candidates, diagnostics: {} }),
+    fetchR2ConceptCandidatesForSolve: async () => ({ candidates, diagnostics: {} }),
     attachPriceMetaToConceptCandidates: async () => ({ requested: 1, priced: 0, missing: 1, extinct: 0 }),
     retrySolveWithConceptCandidates: async ({ retryCandidates }) => {
       assert.equal(retryCandidates[0].solverMarketCost, null);

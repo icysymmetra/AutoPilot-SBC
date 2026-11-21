@@ -1,4 +1,5 @@
 // Publication time dates the feed, not each player's market observation.
+import { decodeFutggCatalogue, selectFutggCatalogue, boundCatalogueResponse } from './futgg-catalogue.js';
 export const FUT_GAME_YEAR = 27;
 export const PRICE_POLICY = Object.freeze({ revalidateMs: 60_000,
   maxReferenceAgeMs: 30 * 60_000, refreshBudgetMs: 18_000, maxRows: 100_000 });
@@ -61,10 +62,12 @@ const withSignal = (work, signal) => new Promise((resolve, reject) => {
 });
 
 export const createFutggPriceClient = ({
-  fetcher = fetch, now = Date.now, storage = null, budgetMs = PRICE_POLICY.refreshBudgetMs,
+  fetcher = fetch, now = Date.now, elapsedNow = Date.now, storage = null, budgetMs = PRICE_POLICY.refreshBudgetMs,
 } = {}) => {
   const states = new Map(), blobs = new Map(), blobPending = new Map(), endpointHealth = new Map();
   let manifestCache = null, manifestPending = null;
+  let catalogueHydration = null, catalogueWrites = Promise.resolve();
+  const cataloguePending = new Map(), catalogueCache = new Map();
   const stateFor = platform => {
     marketKey(platform);
     if (!states.has(platform)) states.set(platform, {
@@ -154,18 +157,27 @@ export const createFutggPriceClient = ({
   };
   const manifest = signal => {
     if (manifestCache && now() - manifestCache.checkedAt < PRICE_POLICY.revalidateMs) return Promise.resolve(manifestCache);
-    if (!manifestPending) manifestPending = requestJson(`${ROOT}/manifest.json`, signal).then(metadata => {
-      blobUrl(metadata, 'player-prices-index');
-      return (manifestCache = { metadata, checkedAt: now() });
-    }).finally(() => { manifestPending = null; });
-    return manifestPending;
+    if (!manifestPending) {
+      const controller = new AbortController(), timer = setTimeout(() => controller.abort(), budgetMs);
+      manifestPending = requestJson(`${ROOT}/manifest.json`, controller.signal).then(metadata => {
+        blobUrl(metadata, 'player-prices-index');
+        return (manifestCache = { metadata, checkedAt: now() });
+      }).finally(() => { clearTimeout(timer); manifestPending = null; });
+    }
+    const pending = manifestPending;
+    return withSignal(() => pending, signal);
   };
   const loadBlob = (metadata, key, signal) => {
     const url = blobUrl(metadata, key), cached = blobs.get(key);
     if (cached?.url === url) return Promise.resolve(cached.data);
-    if (!blobPending.has(url)) blobPending.set(url, requestJson(url, signal, true)
-      .then(data => { blobs.set(key, { url, data }); return data; }).finally(() => { blobPending.delete(url); }));
-    return blobPending.get(url);
+    if (!blobPending.has(url)) {
+      const controller = new AbortController(), timer = setTimeout(() => controller.abort(), budgetMs);
+      blobPending.set(url, requestJson(url, controller.signal, true)
+        .then(data => { blobs.set(key, { url, data }); return data; })
+        .finally(() => { clearTimeout(timer); blobPending.delete(url); }));
+    }
+    const pending = blobPending.get(url);
+    return withSignal(() => pending, signal);
   };
   const refresh = state => {
     if (state.pending) return state.pending;
@@ -234,7 +246,80 @@ export const createFutggPriceClient = ({
     if (operation === 'refresh' || !state.snapshot) await refresh(state);
     return project(normalized, state);
   };
-  return { readPrices,
+  const queryCatalogue = async (request = {}) => {
+    const startedAt = elapsedNow();
+    const platform = request.platform ?? 'console', state = stateFor(platform);
+    await hydrate(state);
+    await refresh(state);
+    const snapshot = state.snapshot;
+    if (!snapshot || state.error) return { rows: [], diagnostics: { source: 'r2', skippedReason: 'prices_unavailable', error: state.error } };
+    const url = blobUrl(snapshot.metadata, 'streamlined-pool');
+    const generation = `${url}|${blobUrl(snapshot.metadata, 'player-prices-index')}`;
+    if (!catalogueHydration) catalogueHydration = (async () => {
+      if (!storage) return;
+      let timer;
+      try {
+        const record = await Promise.race([storage.get(`eaData.catalogue.v1.${FUT_GAME_YEAR}`),
+          new Promise(resolve => { timer = setTimeout(() => resolve(null), 1000); })]);
+        if (record?.schema !== 1 || record.gameYear !== FUT_GAME_YEAR) return;
+        const storedGeneration = `${blobUrl(record.metadata, 'streamlined-pool')}|${blobUrl(record.metadata, 'player-prices-index')}`;
+        if (record.generation !== storedGeneration) return;
+        const rows = decodeFutggCatalogue(record.index, record.pool);
+        catalogueCache.set(storedGeneration, rows);
+        if (storedGeneration === generation) blobs.set('streamlined-pool', { url, data: record.pool });
+      } catch {} finally { clearTimeout(timer); }
+    })();
+    await catalogueHydration;
+    if (!catalogueCache.has(generation)) {
+      if (!cataloguePending.has(generation)) {
+        const remainingMs = budgetMs - (elapsedNow() - startedAt);
+        if (remainingMs <= 0) return { rows: [], diagnostics: { source: 'r2', skippedReason: 'catalogue_timeout' } };
+        const controller = new AbortController();
+        let timer;
+        const work = (async () => {
+          try {
+            timer = setTimeout(() => controller.abort(), remainingMs);
+            const pool = await loadBlob(snapshot.metadata, 'streamlined-pool', controller.signal);
+            if (controller.signal.aborted) throw new Error('Catalogue refresh timed out');
+            const rows = decodeFutggCatalogue(snapshot.index, pool);
+            catalogueCache.set(generation, rows);
+            while (catalogueCache.size > 2) catalogueCache.delete(catalogueCache.keys().next().value);
+            // Serialize writes without blocking discovery. An old in-flight
+            // generation cannot overwrite the current manifest's catalogue.
+            const current = manifestCache?.metadata;
+            if (storage && current && generation === `${blobUrl(current, 'streamlined-pool')}|${blobUrl(current, 'player-prices-index')}`) {
+              const record = { schema: 1, gameYear: FUT_GAME_YEAR, generation,
+                metadata: snapshot.metadata, index: snapshot.index, pool };
+              catalogueWrites = catalogueWrites.catch(() => {}).then(() => storage.set(`eaData.catalogue.v1.${FUT_GAME_YEAR}`, record));
+              void catalogueWrites.catch(() => {});
+            }
+            return rows;
+          } catch (error) { if (blobs.get('streamlined-pool')?.url === url) blobs.delete('streamlined-pool'); throw error; }
+          finally { clearTimeout(timer); }
+        })();
+        cataloguePending.set(generation, work);
+      }
+      try { await cataloguePending.get(generation); }
+      catch (error) { return { rows: [], diagnostics: { source: 'r2', skippedReason: 'catalogue_unavailable', error: error.message } }; }
+      finally { cataloguePending.delete(generation); }
+    }
+    const catalogueRows = catalogueCache.get(generation);
+    if (!catalogueRows || state.snapshot !== snapshot) {
+      return { rows: [], diagnostics: { source: 'r2', skippedReason: 'generation_changed' } };
+    }
+    const eligible = project(catalogueRows.map(p => String(p.definitionId)), state);
+    const rows = catalogueRows.filter(p => eligible.prices[p.definitionId]?.solverMarketCost > 0)
+      .map(p => ({ ...p, solverMarketCost: eligible.prices[p.definitionId].solverMarketCost }));
+    const selected = selectFutggCatalogue(rows, request);
+    selected.rows = selected.rows.map(p => ({ ...p, priceMeta: eligible.prices[p.definitionId] }));
+    selected.extraCachedRows = selected.extraCachedRows.map(p => ({ ...p, priceMeta: eligible.prices[p.definitionId] }));
+    selected.diagnostics = { ...selected.diagnostics, source: 'r2', platform, gameYear: FUT_GAME_YEAR,
+      catalogueGeneration: generation, snapshotGeneration: snapshot.generation,
+      snapshotPublishedAt: selected.rows[0]?.priceMeta?.snapshotPublishedAt ?? null,
+      refreshNeeded: eligible.refreshNeeded };
+    return boundCatalogueResponse(selected);
+  };
+  return { readPrices, queryCatalogue,
     async getPrices(ids, platform = 'console') {
       const result = await readPrices(ids, platform, { operation: 'refresh' });
       return new Map(Object.entries(result.prices));

@@ -471,7 +471,7 @@ test('production concept detection blocks flags, metadata and concept ids', () =
 
 test('production submission guard prevents calling EA with a concept squad', async () => {
   let submissions = 0;
-  const context = load(['submitSbcChallenge'], {
+  const context = load(['readSquadItemsForSubmit', 'submitSbcChallenge'], {
     resolveSlotItem: slot => slot.item,
     isConceptPlayerRecord: item => item.concept === true,
     ensureSbcSetById() { throw new Error('Must not load a set for concept submission'); },
@@ -483,7 +483,8 @@ test('production submission guard prevents calling EA with a concept squad', asy
   assert.equal(submissions, 0);
 });
 
-const SUBMIT_GATE = ['readSquadItemsForSubmit', 'toIdentityItem', 'compareAppliedIdentity',
+const SUBMIT_GATE = ['readSquadItemsForSubmit', 'readSubmittedFieldItems', 'removeSubmittedEaItems',
+  'toIdentityItem', 'compareAppliedIdentity',
   'verifiedApplyByChallenge', 'verifySubmittableChallenge', 'submitSbcChallenge'];
 function submitGateGlobals(overrides = {}) {
   return {
@@ -497,6 +498,7 @@ function submitGateGlobals(overrides = {}) {
     callPurchaseReceiptBridge: async () => {}, getConceptPurchaseOwnerId: () => null,
     forgetRecentConceptPurchaseItems() {},
     markPendingCompletionAutoFetch() {}, clearPlayersSnapshotCache() {},
+    window: {},
     ...overrides,
   };
 }
@@ -655,7 +657,10 @@ test('successful SBC submission removes spent purchases from subsequent recovery
   });
   for (const id of [1001, 1002]) context.rememberRecentConceptPurchaseDefinition(27, { id, definitionId: 27 });
   await context.submitSbcChallenge({ id: 1, setId: 1, canSubmit: () => true,
-    squad: { getPlayers: () => [{ item: { id: 1001, definitionId: 27 } }] },
+    squad: {
+      getPlayers: () => [{ item: { id: 1001, definitionId: 27 } }],
+      getFieldPlayers() { return this.getPlayers(); },
+    },
   });
   assert.deepEqual(Array.from(context.getRecentConceptPurchasePlayersSnapshot([27]), player => player.id), [1002]);
   assert.equal(completed[0].action, 'complete');

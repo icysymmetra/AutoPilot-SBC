@@ -50,10 +50,12 @@
         "page/ea-data-bridge.css",
         "data/changelog.json",
         "solver/solver.js",
+        "solver/cost-policy.js",
         "solver/chemistry.js",
         "solver/constraint-compiler.js",
         "solver/points-solver.js",
         "solver/concept-players.js",
+        "solver/exact-planner.js",
         "page/autopilot-settings-controls.js",
         "page/autopilot-settings-tab.js",
         "page/autopilot-settings.css"

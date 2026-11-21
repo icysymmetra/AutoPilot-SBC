@@ -1,0 +1,1641 @@
+{
+ "description": "Club challenges the planted-witness fuzzer proved solvable (witness passes the independent oracle and the production validator; exhaustive search agrees) that the solver used to report as unsolvable (tight exact distinct counts). Fixed by the solver's completion search on 2026-11-17; kept as frozen regressions: each must solve with a squad the oracle accepts (fuzzer target club-known and tests/solver-search-regressions.test.mjs). The file name is historical.",
+ "provenance": {
+  "fuzzer": "tests/solver-webapp-fuzz.mjs --target club",
+  "seed": 20261117,
+  "capturedOn": "2026-11-17"
+ },
+ "cases": [
+  {
+   "name": "seed20261117-case2",
+   "n": 11,
+   "generation": false,
+   "shape": "diverse",
+   "tight": false,
+   "rules": [
+    {
+     "type": "league_count",
+     "op": "exact",
+     "count": 11
+    },
+    {
+     "type": "league_id",
+     "op": "min",
+     "count": 1,
+     "value": [
+      11
+     ]
+    },
+    {
+     "type": "same_league_count",
+     "op": "min",
+     "count": 1
+    }
+   ],
+   "witnessIds": [
+    "owned:1",
+    "owned:2",
+    "owned:4",
+    "owned:5",
+    "owned:7",
+    "owned:8",
+    "owned:9",
+    "owned:12",
+    "owned:15",
+    "owned:16",
+    "owned:18"
+   ],
+   "club": [
+    {
+     "rating": 70,
+     "teamId": 1028,
+     "leagueId": 8,
+     "nationId": 9,
+     "preferredPositionId": 3,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20000,
+     "id": "owned:0",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "RB",
+     "alternativePositionIds": [
+      3
+     ],
+     "alternativePositionNames": [
+      "RB"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 67,
+     "teamId": 1009,
+     "leagueId": 3,
+     "nationId": 9,
+     "preferredPositionId": 12,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20001,
+     "id": "owned:1",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "RM",
+     "alternativePositionIds": [
+      12
+     ],
+     "alternativePositionNames": [
+      "RM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 71,
+     "teamId": 1044,
+     "leagueId": 11,
+     "nationId": 13,
+     "preferredPositionId": 12,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20002,
+     "id": "owned:2",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "RM",
+     "alternativePositionIds": [
+      12
+     ],
+     "alternativePositionNames": [
+      "RM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 77,
+     "teamId": 1042,
+     "leagueId": 11,
+     "nationId": 8,
+     "preferredPositionId": 25,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20003,
+     "id": "owned:3",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "ST",
+     "alternativePositionIds": [
+      25
+     ],
+     "alternativePositionNames": [
+      "ST"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 76,
+     "teamId": 1016,
+     "leagueId": 5,
+     "nationId": 11,
+     "preferredPositionId": 16,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20004,
+     "id": "owned:4",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "LM",
+     "alternativePositionIds": [
+      16
+     ],
+     "alternativePositionNames": [
+      "LM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 72,
+     "teamId": 1007,
+     "leagueId": 2,
+     "nationId": 4,
+     "preferredPositionId": 14,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20005,
+     "id": "owned:5",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "CM",
+     "alternativePositionIds": [
+      14
+     ],
+     "alternativePositionNames": [
+      "CM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 65,
+     "teamId": 1017,
+     "leagueId": 5,
+     "nationId": 2,
+     "preferredPositionId": 27,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20006,
+     "id": "owned:6",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "LW",
+     "alternativePositionIds": [
+      27
+     ],
+     "alternativePositionNames": [
+      "LW"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 68,
+     "teamId": 1034,
+     "leagueId": 9,
+     "nationId": 5,
+     "preferredPositionId": 5,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20007,
+     "id": "owned:7",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CB",
+     "alternativePositionIds": [
+      5
+     ],
+     "alternativePositionNames": [
+      "CB"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 84,
+     "teamId": 1014,
+     "leagueId": 4,
+     "nationId": 10,
+     "preferredPositionId": 18,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20008,
+     "id": "owned:8",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "CAM",
+     "alternativePositionIds": [
+      18
+     ],
+     "alternativePositionNames": [
+      "CAM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 83,
+     "teamId": 1038,
+     "leagueId": 10,
+     "nationId": 3,
+     "preferredPositionId": 10,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20009,
+     "id": "owned:9",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "CDM",
+     "alternativePositionIds": [
+      10
+     ],
+     "alternativePositionNames": [
+      "CDM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 59,
+     "teamId": 1007,
+     "leagueId": 2,
+     "nationId": 13,
+     "preferredPositionId": 10,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20010,
+     "id": "owned:10",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CDM",
+     "alternativePositionIds": [
+      10
+     ],
+     "alternativePositionNames": [
+      "CDM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 63,
+     "teamId": 1023,
+     "leagueId": 7,
+     "nationId": 7,
+     "preferredPositionId": 3,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20011,
+     "id": "owned:11",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "RB",
+     "alternativePositionIds": [
+      3
+     ],
+     "alternativePositionNames": [
+      "RB"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 73,
+     "teamId": 1026,
+     "leagueId": 7,
+     "nationId": 9,
+     "preferredPositionId": 14,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20012,
+     "id": "owned:12",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "CM",
+     "alternativePositionIds": [
+      14
+     ],
+     "alternativePositionNames": [
+      "CM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 67,
+     "teamId": 1037,
+     "leagueId": 10,
+     "nationId": 1,
+     "preferredPositionId": 27,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20013,
+     "id": "owned:13",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "LW",
+     "alternativePositionIds": [
+      27
+     ],
+     "alternativePositionNames": [
+      "LW"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 72,
+     "teamId": 1037,
+     "leagueId": 10,
+     "nationId": 1,
+     "preferredPositionId": 0,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20014,
+     "id": "owned:14",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "GK",
+     "alternativePositionIds": [
+      0
+     ],
+     "alternativePositionNames": [
+      "GK"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 76,
+     "teamId": 1002,
+     "leagueId": 1,
+     "nationId": 2,
+     "preferredPositionId": 0,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20015,
+     "id": "owned:15",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "GK",
+     "alternativePositionIds": [
+      0
+     ],
+     "alternativePositionNames": [
+      "GK"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 66,
+     "teamId": 1019,
+     "leagueId": 6,
+     "nationId": 9,
+     "preferredPositionId": 10,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20016,
+     "id": "owned:16",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "CDM",
+     "alternativePositionIds": [
+      10
+     ],
+     "alternativePositionNames": [
+      "CDM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 74,
+     "teamId": 1015,
+     "leagueId": 4,
+     "nationId": 4,
+     "preferredPositionId": 14,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20017,
+     "id": "owned:17",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CM",
+     "alternativePositionIds": [
+      14
+     ],
+     "alternativePositionNames": [
+      "CM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 74,
+     "teamId": 1028,
+     "leagueId": 8,
+     "nationId": 5,
+     "preferredPositionId": 14,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20018,
+     "id": "owned:18",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CM",
+     "alternativePositionIds": [
+      14
+     ],
+     "alternativePositionNames": [
+      "CM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    }
+   ]
+  },
+  {
+   "name": "seed20261117-case3",
+   "n": 11,
+   "generation": false,
+   "shape": "diverse",
+   "tight": false,
+   "rules": [
+    {
+     "type": "league_count",
+     "op": "exact",
+     "count": 7
+    },
+    {
+     "type": "league_id",
+     "op": "min",
+     "count": 2,
+     "value": [
+      1
+     ]
+    },
+    {
+     "type": "nation_count",
+     "op": "exact",
+     "count": 8
+    }
+   ],
+   "witnessIds": [
+    "owned:0",
+    "owned:1",
+    "owned:3",
+    "owned:4",
+    "owned:5",
+    "owned:6",
+    "owned:7",
+    "owned:8",
+    "owned:9",
+    "owned:10",
+    "owned:11"
+   ],
+   "club": [
+    {
+     "rating": 80,
+     "teamId": 1022,
+     "leagueId": 6,
+     "nationId": 9,
+     "preferredPositionId": 27,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20000,
+     "id": "owned:0",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "LW",
+     "alternativePositionIds": [
+      27
+     ],
+     "alternativePositionNames": [
+      "LW"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 80,
+     "teamId": 1002,
+     "leagueId": 1,
+     "nationId": 3,
+     "preferredPositionId": 16,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20001,
+     "id": "owned:1",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "LM",
+     "alternativePositionIds": [
+      16
+     ],
+     "alternativePositionNames": [
+      "LM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 77,
+     "teamId": 1020,
+     "leagueId": 6,
+     "nationId": 13,
+     "preferredPositionId": 27,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20002,
+     "id": "owned:2",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "LW",
+     "alternativePositionIds": [
+      27
+     ],
+     "alternativePositionNames": [
+      "LW"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 83,
+     "teamId": 1012,
+     "leagueId": 3,
+     "nationId": 4,
+     "preferredPositionId": 25,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20003,
+     "id": "owned:3",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "ST",
+     "alternativePositionIds": [
+      25
+     ],
+     "alternativePositionNames": [
+      "ST"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 78,
+     "teamId": 1024,
+     "leagueId": 7,
+     "nationId": 12,
+     "preferredPositionId": 5,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20004,
+     "id": "owned:4",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CB",
+     "alternativePositionIds": [
+      5
+     ],
+     "alternativePositionNames": [
+      "CB"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 81,
+     "teamId": 1008,
+     "leagueId": 2,
+     "nationId": 2,
+     "preferredPositionId": 14,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20005,
+     "id": "owned:5",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "CM",
+     "alternativePositionIds": [
+      14
+     ],
+     "alternativePositionNames": [
+      "CM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 77,
+     "teamId": 1002,
+     "leagueId": 1,
+     "nationId": 7,
+     "preferredPositionId": 16,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20006,
+     "id": "owned:6",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "LM",
+     "alternativePositionIds": [
+      16
+     ],
+     "alternativePositionNames": [
+      "LM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 73,
+     "teamId": 1016,
+     "leagueId": 5,
+     "nationId": 6,
+     "preferredPositionId": 25,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20007,
+     "id": "owned:7",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "ST",
+     "alternativePositionIds": [
+      25
+     ],
+     "alternativePositionNames": [
+      "ST"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 77,
+     "teamId": 1008,
+     "leagueId": 2,
+     "nationId": 9,
+     "preferredPositionId": 5,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20008,
+     "id": "owned:8",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CB",
+     "alternativePositionIds": [
+      5
+     ],
+     "alternativePositionNames": [
+      "CB"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 68,
+     "teamId": 1021,
+     "leagueId": 6,
+     "nationId": 6,
+     "preferredPositionId": 23,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20009,
+     "id": "owned:9",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "RW",
+     "alternativePositionIds": [
+      23
+     ],
+     "alternativePositionNames": [
+      "RW"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 73,
+     "teamId": 1015,
+     "leagueId": 4,
+     "nationId": 2,
+     "preferredPositionId": 14,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20010,
+     "id": "owned:10",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "CM",
+     "alternativePositionIds": [
+      14
+     ],
+     "alternativePositionNames": [
+      "CM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 73,
+     "teamId": 1013,
+     "leagueId": 4,
+     "nationId": 17,
+     "preferredPositionId": 12,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20011,
+     "id": "owned:11",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "RM",
+     "alternativePositionIds": [
+      12
+     ],
+     "alternativePositionNames": [
+      "RM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 81,
+     "teamId": 1001,
+     "leagueId": 1,
+     "nationId": 12,
+     "preferredPositionId": 25,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20012,
+     "id": "owned:12",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "ST",
+     "alternativePositionIds": [
+      25
+     ],
+     "alternativePositionNames": [
+      "ST"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 81,
+     "teamId": 1021,
+     "leagueId": 6,
+     "nationId": 3,
+     "preferredPositionId": 23,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20013,
+     "id": "owned:13",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "RW",
+     "alternativePositionIds": [
+      23
+     ],
+     "alternativePositionNames": [
+      "RW"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    }
+   ]
+  },
+  {
+   "name": "seed20261117-case8",
+   "n": 5,
+   "generation": false,
+   "shape": "diverse",
+   "tight": true,
+   "rules": [
+    {
+     "type": "league_count",
+     "op": "exact",
+     "count": 5
+    },
+    {
+     "type": "team_rating",
+     "op": "min",
+     "count": 78
+    },
+    {
+     "type": "league_id",
+     "op": "min",
+     "count": 1,
+     "value": [
+      8
+     ]
+    }
+   ],
+   "witnessIds": [
+    "owned:0",
+    "owned:2",
+    "owned:3",
+    "owned:6",
+    "owned:7"
+   ],
+   "club": [
+    {
+     "rating": 71,
+     "teamId": 1041,
+     "leagueId": 10,
+     "nationId": 3,
+     "preferredPositionId": 16,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20000,
+     "id": "owned:0",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "LM",
+     "alternativePositionIds": [
+      16
+     ],
+     "alternativePositionNames": [
+      "LM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 67,
+     "teamId": 1045,
+     "leagueId": 10,
+     "nationId": 11,
+     "preferredPositionId": 0,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20001,
+     "id": "owned:1",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "GK",
+     "alternativePositionIds": [
+      0
+     ],
+     "alternativePositionNames": [
+      "GK"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 81,
+     "teamId": 1004,
+     "leagueId": 1,
+     "nationId": 17,
+     "preferredPositionId": 18,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20002,
+     "id": "owned:2",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CAM",
+     "alternativePositionIds": [
+      18
+     ],
+     "alternativePositionNames": [
+      "CAM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 83,
+     "teamId": 1034,
+     "leagueId": 8,
+     "nationId": 2,
+     "preferredPositionId": 7,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20003,
+     "id": "owned:3",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "LB",
+     "alternativePositionIds": [
+      7
+     ],
+     "alternativePositionNames": [
+      "LB"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 83,
+     "teamId": 1018,
+     "leagueId": 1,
+     "nationId": 10,
+     "preferredPositionId": 10,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20004,
+     "id": "owned:4",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "CDM",
+     "alternativePositionIds": [
+      10
+     ],
+     "alternativePositionNames": [
+      "CDM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 65,
+     "teamId": 1008,
+     "leagueId": 10,
+     "nationId": 3,
+     "preferredPositionId": 18,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20005,
+     "id": "owned:5",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CAM",
+     "alternativePositionIds": [
+      18
+     ],
+     "alternativePositionNames": [
+      "CAM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 76,
+     "teamId": 1024,
+     "leagueId": 6,
+     "nationId": 8,
+     "preferredPositionId": 12,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20006,
+     "id": "owned:6",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "RM",
+     "alternativePositionIds": [
+      12
+     ],
+     "alternativePositionNames": [
+      "RM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 66,
+     "teamId": 1030,
+     "leagueId": 7,
+     "nationId": 17,
+     "preferredPositionId": 5,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20007,
+     "id": "owned:7",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CB",
+     "alternativePositionIds": [
+      5
+     ],
+     "alternativePositionNames": [
+      "CB"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    }
+   ]
+  },
+  {
+   "name": "seed20261117-case51",
+   "n": 5,
+   "generation": false,
+   "shape": "clustered",
+   "tight": true,
+   "rules": [
+    {
+     "type": "nation_count",
+     "op": "exact",
+     "count": 4
+    },
+    {
+     "type": "club_count",
+     "op": "exact",
+     "count": 2
+    },
+    {
+     "type": "league_id",
+     "op": "min",
+     "count": 2,
+     "value": [
+      5
+     ]
+    },
+    {
+     "type": "league_count",
+     "op": "min",
+     "count": 2
+    }
+   ],
+   "witnessIds": [
+    "owned:0",
+    "owned:1",
+    "owned:2",
+    "owned:4",
+    "owned:7"
+   ],
+   "club": [
+    {
+     "rating": 80,
+     "teamId": 1003,
+     "leagueId": 1,
+     "nationId": 8,
+     "preferredPositionId": 12,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20000,
+     "id": "owned:0",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "RM",
+     "alternativePositionIds": [
+      12
+     ],
+     "alternativePositionNames": [
+      "RM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 54,
+     "teamId": 1003,
+     "leagueId": 1,
+     "nationId": 6,
+     "preferredPositionId": 14,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20001,
+     "id": "owned:1",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CM",
+     "alternativePositionIds": [
+      14
+     ],
+     "alternativePositionNames": [
+      "CM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 62,
+     "teamId": 1018,
+     "leagueId": 5,
+     "nationId": 21,
+     "preferredPositionId": 5,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20002,
+     "id": "owned:2",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "CB",
+     "alternativePositionIds": [
+      5
+     ],
+     "alternativePositionNames": [
+      "CB"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 66,
+     "teamId": 1025,
+     "leagueId": 5,
+     "nationId": 25,
+     "preferredPositionId": 0,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20003,
+     "id": "owned:3",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "GK",
+     "alternativePositionIds": [
+      0
+     ],
+     "alternativePositionNames": [
+      "GK"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 56,
+     "teamId": 1003,
+     "leagueId": 1,
+     "nationId": 24,
+     "preferredPositionId": 14,
+     "providerRarityCode": 1,
+     "solverMarketCost": null,
+     "definitionId": 20004,
+     "id": "owned:4",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 1,
+     "rareflag": 1,
+     "preferredPositionName": "CM",
+     "alternativePositionIds": [
+      14
+     ],
+     "alternativePositionNames": [
+      "CM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 73,
+     "teamId": 1002,
+     "leagueId": 5,
+     "nationId": 23,
+     "preferredPositionId": 18,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20005,
+     "id": "owned:5",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CAM",
+     "alternativePositionIds": [
+      18
+     ],
+     "alternativePositionNames": [
+      "CAM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 81,
+     "teamId": 1008,
+     "leagueId": 5,
+     "nationId": 22,
+     "preferredPositionId": 3,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20006,
+     "id": "owned:6",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "RB",
+     "alternativePositionIds": [
+      3
+     ],
+     "alternativePositionNames": [
+      "RB"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    },
+    {
+     "rating": 57,
+     "teamId": 1018,
+     "leagueId": 5,
+     "nationId": 21,
+     "preferredPositionId": 14,
+     "providerRarityCode": 0,
+     "solverMarketCost": null,
+     "definitionId": 20007,
+     "id": "owned:7",
+     "concept": false,
+     "isConcept": false,
+     "isOwned": true,
+     "rarityId": 0,
+     "rareflag": 0,
+     "preferredPositionName": "CM",
+     "alternativePositionIds": [
+      14
+     ],
+     "alternativePositionNames": [
+      "CM"
+     ],
+     "isSpecial": false,
+     "isTradeable": false,
+     "tradable": false,
+     "isUntradeable": true,
+     "owners": 1,
+     "solverOwnedValue": 0,
+     "nativeMetadataVerified": true
+    }
+   ]
+  }
+ ]
+}

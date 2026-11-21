@@ -83,7 +83,7 @@ const assert = require('node:assert/strict');
     }; })()`);
     await page.evaluate(quote => window.renderAcceptancePrice(quote), pcResult.prices['239085']);
     await page.locator('#price-output').screenshot({ path: path.join(artifacts, 'price-reference.png') });
-    assert.match(await page.locator('#price-output').innerText(), /coins.*feed/);
+    assert.match(await page.locator('#price-output').innerText(), /coins · (just now|\d+ (min|hr) ago)/);
     report.checks.push('Packaged price renderer displayed live reference amount and feed age in a browser fixture');
     assert.deepEqual(report.pageErrors, []);
     report.status = 'passed';

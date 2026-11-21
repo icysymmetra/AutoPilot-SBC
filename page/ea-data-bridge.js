@@ -466,6 +466,16 @@
     return Math.max(0, Math.round(base * (1 + r)));
   };
 
+  // Wait after a successful submit. A shorter wait is used only when another
+  // planned squad, entry or cycle follows; the wait after the last one is kept.
+  const SBC_SUBMIT_COOLDOWN_NEXT_MS = 2000;
+  const SBC_SUBMIT_COOLDOWN_FINAL_MS = 4500;
+  const submitCooldownMs = (anotherFollows) =>
+    jitterMs(
+      anotherFollows ? SBC_SUBMIT_COOLDOWN_NEXT_MS : SBC_SUBMIT_COOLDOWN_FINAL_MS,
+      0.35,
+    );
+
   const parseStatusNumber = (value) => {
     const n = Number(value);
     return Number.isFinite(n) ? n : null;
@@ -493,6 +503,32 @@
     sbcApiLastStartAt = Date.now();
   };
 
+  // The account/persona/session a multi-solve plan was generated under. While
+  // its submission runs, every SBC call and item move is refused at dispatch
+  // once that context is no longer current.
+  let sbcWriteContext = null;
+  // The account/persona (context key, not the session) a set-solve or
+  // sequence plan was made for. Those runs can outlast an EA re-authentication,
+  // which rotates the session, so only the identity is pinned; each submit
+  // still checks its own session.
+  let sbcRunIdentityKey = null;
+  const holdRunIdentity = (key) => {
+    const previous = sbcRunIdentityKey;
+    sbcRunIdentityKey = key ?? null;
+    return () => { sbcRunIdentityKey = previous; };
+  };
+  const readWriteContextRefusal = () => {
+    const sessionChanged = Boolean(sbcWriteContext) && !isPriceActionContextCurrent(sbcWriteContext);
+    let identityChanged = false;
+    if (sbcRunIdentityKey != null) {
+      try { identityChanged = getPriceActionContext().key !== sbcRunIdentityKey; } catch { identityChanged = true; }
+    }
+    if (!sessionChanged && !identityChanged) return null;
+    const message = "The EA account or session changed during the run. Nothing more was sent.";
+    return { success: false, status: null, data: null, error: "EA_SUBMIT_CONTEXT_CHANGED",
+      validation: { ok: false, code: "EA_SUBMIT_CONTEXT_CHANGED", message } };
+  };
+
   const sbcApiCall = async (
     label,
     fn,
@@ -504,13 +540,16 @@
     } = {},
   ) =>
     enqueueSbcApi(async () => {
-      if (!isSbcAutomationActive()) return fn();
+      if (!isSbcAutomationActive()) return readWriteContextRefusal() ?? fn();
 
       const attempts = Math.max(1, Number(maxAttempts) || 1);
       let last = null;
 
       for (let attempt = 1; attempt <= attempts; attempt += 1) {
         await paceSbcApi(minGapMs);
+        // Checked after pacing, immediately before dispatch.
+        const contextRefusal = readWriteContextRefusal();
+        if (contextRefusal) return contextRefusal;
         try {
           const res = await fn();
           last = res;
@@ -2234,9 +2273,13 @@
             return refusedSubmissionObservable("EA_SUBMIT_IN_FLIGHT");
           }
           record.savePermit = false;
+          let current = true;
+          try { current = typeof record.isCurrent !== "function" || record.isCurrent() === true; } catch { current = false; }
+          if (!current) return refusedSubmissionObservable("EA_SUBMIT_CONTEXT_CHANGED");
           saveFence.depth += 1;
           try {
-            return save.call(this, challenge, ...args); // the submit's own save
+            // The submit's own save; see gateSubmissionSave.
+            return gateSubmissionSave(save.call(this, challenge, ...args), record);
           } finally {
             saveFence.depth -= 1;
           }
@@ -2576,10 +2619,24 @@
     challenge = currentChallenge,
   ) => {
     if (!challenge) return;
-    try {
-      const loaded = await loadChallenge(challenge, true, { force: true });
-      if (loaded?.data?.squad) challenge.squad = loaded.data.squad;
-    } catch {}
+    // loadChallenge owns adoption: it copies EA's cards into the open squad,
+    // or installs EA's squad when there is none. When it fails or refuses (a
+    // layout change), the open squad is left alone: open native panels hold
+    // that object, and swapping it under them makes their next edit or save
+    // act on the wrong squad.
+    let loaded = null;
+    try { loaded = await loadChallenge(challenge, true, { force: true }); } catch {}
+    if (loaded?.success !== true) {
+      if (loaded?.error?.code === "EA_CHALLENGE_LAYOUT_CHANGED") {
+        showToast({
+          type: "info",
+          title: "Squad Layout Changed",
+          message: "The challenge's squad layout changed while it was open. Reopen the challenge to see the current squad.",
+          timeoutMs: 7000,
+        });
+      }
+      return;
+    }
     const payload = { squad: challenge?.squad ?? null };
     try {
       challenge?.onDataChange?.notify?.(payload);
@@ -3371,6 +3428,15 @@
     return buckets;
   };
 
+  // A slot-directed plan names the same ID in its slot map; hybrid apply
+  // places by that map, so a bought card must replace the concept there too.
+  const rewriteSlotSolutionId = (entry, fromId, toId) => {
+    const slotIds = entry?.slotSolution?.fieldSlotToPlayerId;
+    if (!Array.isArray(slotIds)) return;
+    const index = slotIds.findIndex((value) => String(value) === String(fromId));
+    if (index >= 0) slotIds[index] = toId;
+  };
+
   const replaceConceptOccurrenceInEntry = (row, ownedPlayer) => {
     const source = row?.source;
     const entry = source?.entry;
@@ -3385,6 +3451,7 @@
       String(ids[targetIndex]) === String(originalSolverId)
     ) {
       ids[targetIndex] = ownedPlayer.id;
+      rewriteSlotSolutionId(entry, originalSolverId, ownedPlayer.id);
       return true;
     }
     const definitionId = readNumeric(row?.definitionId);
@@ -3395,6 +3462,7 @@
       const candidateDef = getSolverPlanConceptDefinitionId(player, solverId);
       if (definitionId != null && candidateDef !== definitionId) continue;
       ids[index] = ownedPlayer.id;
+      rewriteSlotSolutionId(entry, solverId, ownedPlayer.id);
       return true;
     }
     return false;
@@ -5947,6 +6015,11 @@
   ensureApplyPerfCollector();
 
   const moveItemsToClub = async (items) => {
+    if (readWriteContextRefusal()) {
+      const error = new Error("The EA account or session changed during the run. Nothing more was sent.");
+      error.code = "EA_SUBMIT_CONTEXT_CHANGED";
+      throw error;
+    }
     if (!items?.length) return 0;
     const ItemPile = resolveItemPileEnum();
     const clubPile = ItemPile.CLUB ?? 7;
@@ -6501,6 +6574,15 @@
   };
 
   const applySolutionToChallenge = async (challenge, ids, options = {}) => {
+    // A repeatable challenge that EA reset has no squad until it is reloaded;
+    // reload before refusing, and count that reload as this apply's own.
+    let loadedUpFront = false;
+    if (!challenge?.squad && options?.preHydratedChallenge !== true && challenge?.id != null) {
+      try {
+        const loaded = await loadChallenge(challenge, true, { force: true });
+        loadedUpFront = loaded?.success === true && Boolean(challenge?.squad);
+      } catch {}
+    }
     if (!challenge?.squad) {
       verifiedApplyByChallenge.delete(challenge);
       const error = new Error("The challenge squad is not loaded, so nothing was applied.");
@@ -6511,7 +6593,7 @@
     verifiedApplyByChallenge.delete(challenge);
     const lookupKey = options.lookupKey ?? "id";
     const playerById = options?.playerById ?? null;
-    const preHydratedChallenge = options?.preHydratedChallenge === true;
+    const preHydratedChallenge = options?.preHydratedChallenge === true || loadedUpFront;
     const perfStartedAt = Date.now();
     const perf = {
       lookupMs: 0,
@@ -6765,8 +6847,15 @@
       requiredDefIds.add(defId);
       requiredDefIds.add(String(defId));
     }
+    // Multi-solve plans reserve exact item IDs across squads, so a copy of the
+    // same player is never an acceptable stand-in there.
+    const exactIds = options?.exactIds === true;
     const pickItemForId = (id) => {
       const match = lookup?.get(id) ?? lookup?.get(String(id)) ?? null;
+      if (exactIds) {
+        const exact = match ?? squadItemById.get(id) ?? squadItemById.get(String(id)) ?? null;
+        return exact?.id != null && String(exact.id) === String(id) && !usedIds.has(exact.id) ? exact : null;
+      }
       if (!match) {
         // If the player is already placed in this SBC squad, prefer using that exact item.
         const inSquad =
@@ -6825,6 +6914,18 @@
       if (picked) markUsed(picked);
       return picked;
     });
+    if (exactIds) {
+      const missing = filteredIds.filter((_, index) => !chosenItems[index]);
+      if (missing.length || filteredIds.length !== (ids || []).length) {
+        // Before any move or save.
+        const error = new Error(
+          `Cannot apply squad: ${missing.length || 1} planned player(s) missing from club/storage.`,
+        );
+        error.code = "EA_APPLY_IDS_MISSING";
+        error.outcome = { phase: "lookup", kind: "ownership", missing };
+        throw error;
+      }
+    }
     let applyIds = filteredIds.map((id, index) => chosenItems[index]?.id ?? id);
     const applyLookup = new Map();
     for (const item of chosenItems) {
@@ -6843,6 +6944,13 @@
             force: true,
           }),
         );
+    if (!shouldSkipPreApplyLoad && loadBeforeApply?.success !== true) {
+      // Preserving cards from a squad EA could not re-read can overwrite a
+      // newer saved card, and the post-save check compares against the list
+      // built here, so it would not notice. Stop before any move or save.
+      verifiedApplyByChallenge.delete(challenge);
+      throw challengeReloadError(loadBeforeApply);
+    }
     const squadEntity =
       challenge?.squad ??
       loadBeforeApply?.data?.squad ??
@@ -6921,7 +7029,7 @@
       }
       return remapped;
     };
-    applyIds = remapStorageDuplicates(applyIds, effectiveLookup);
+    if (!exactIds) applyIds = remapStorageDuplicates(applyIds, effectiveLookup);
     const baseSlotSolution = options?.slotSolution ?? null;
     const effectiveSlotSolution =
       baseSlotSolution &&
@@ -7435,6 +7543,7 @@
     preserveExistingValid = false,
     onApplied,
     state = {},
+    exactIds = false,
   }) => {
     verifiedApplyByChallenge.delete(challenge);
     if (!challenge?.squad) {
@@ -7480,6 +7589,18 @@
         continue;
       }
       missingIds.push(id);
+    }
+
+    if (exactIds) {
+      // A planned ID must be found as itself; a concept stand-in or a
+      // different copy is a missing card. Refuse before any move or save.
+      const inexact = ids.filter((id) => {
+        const match = experimentLookupById(resolvedLookup, id);
+        return !match || match.concept || String(match.id) !== String(id);
+      });
+      if (inexact.length) {
+        return { ok: false, reason: "IDS_MISSING", missingIds: inexact, conceptIds, appliedCount: 0, mutated: false };
+      }
     }
 
     if (!applyLookup.size) {
@@ -7604,6 +7725,17 @@
     if (!challenge?.squad) {
       throw new Error("No open challenge available for experimental apply.");
     }
+    if (options?.preHydratedChallenge !== true) {
+      // Preserved cards come from the open squad; one that EA has since
+      // replaced would be written back, and verification compares against
+      // what we wrote. The layout comes from it too. Re-read first, and stop
+      // before any write on failure.
+      const reloaded = await loadChallenge(challenge, true, { force: true });
+      if (reloaded?.success !== true || !challenge?.squad?.setPlayers) {
+        verifiedApplyByChallenge.delete(challenge);
+        throw challengeReloadError(reloaded);
+      }
+    }
 
     const ids = Array.isArray(solutionIds)
       ? solutionIds.filter((id) => id != null)
@@ -7686,6 +7818,7 @@
       playerById,
       slotSolution: options?.slotSolution ?? null,
       preserveExistingValid: options?.preserveExistingValid !== false,
+      exactIds: options?.exactIds === true,
       onApplied: (stats) => {
         log("debug", "[EA Data] Experimental apply applied", stats);
       },
@@ -7770,6 +7903,16 @@
         if (experimentalResult?.ok) {
           return readAppliedItemsFromChallenge(challenge);
         }
+        if (experimentalResult?.reason === "IDS_MISSING") {
+          // Exact IDs were required and some are gone; default apply would
+          // refuse the same way after another lookup.
+          const error = new Error(
+            `Cannot apply squad: ${experimentalResult.missingIds?.length || 1} planned player(s) missing from club/storage.`,
+          );
+          error.code = "EA_APPLY_IDS_MISSING";
+          error.outcome = { phase: "lookup", kind: "ownership", missing: experimentalResult.missingIds ?? [] };
+          throw error;
+        }
         if (applyState.mutated || experimentalResult?.mutated) {
           applyState.mutated = true;
           throw createHybridApplyError(experimentalResult);
@@ -7788,6 +7931,9 @@
           if (!error?.code) error.code = "EA_APPLY_UNRESOLVED";
           throw error;
         }
+        if (options?.exactIds === true && error?.code === "EA_APPLY_IDS_MISSING") throw error;
+        // Default apply would re-read and refuse the same way.
+        if (error?.code === "EA_CHALLENGE_RELOAD_FAILED") throw error;
         log(
           "debug",
           "[EA Data] Experimental apply failed; falling back to default apply",
@@ -8749,6 +8895,82 @@
   };
 
 
+  // What EA does with a network answer (11502): install the squad, start a
+  // not-started challenge, and tell the native requirement and button views.
+  // An existing squad object keeps its identity and takes the loaded cards:
+  // the open overview controller holds its own reference to it, swaps cards
+  // on that reference and saves challenge.squad. (EA's UTSquadEntity.update
+  // copies slots only for squads with a manager, which SBC squads lack.)
+  // The error for an apply whose required challenge reload did not succeed.
+  const challengeReloadError = (loaded) => {
+    const layoutChanged = loaded?.error?.code === "EA_CHALLENGE_LAYOUT_CHANGED";
+    const error = new Error(layoutChanged
+      ? "The challenge's squad layout changed while it was open. Reopen the challenge and try again. Nothing was applied."
+      : "The challenge could not be reloaded, so nothing was applied. Try again in a moment.");
+    error.code = "EA_CHALLENGE_RELOAD_FAILED";
+    return error;
+  };
+
+  const adoptLoadedChallengeSquad = (challenge, squad) => {
+    if (!challenge || !squad) return "no-squad";
+    const existing = challenge.squad;
+    // The layout the copy cannot carry over: the formation (a DTO, compared by
+    // its id or name) and the brick slots. Per-slot requirements are not compared.
+    const layoutOf = (entity) => {
+      const formation = entity?.getFormation?.();
+      const formationKey = typeof formation === "string" ? formation
+        : String(formation?.getId?.() ?? formation?.getName?.() ?? formation?.id ?? formation?.name ?? "");
+      const bricks = (entity?.getPlayers?.() ?? []).map((slot) => (slot?.isBrick?.() ? "B" : "-")).join("");
+      return formationKey + "|" + bricks;
+    };
+    const cardsOf = (entity) =>
+      (entity?.getPlayers?.() ?? []).map((slot) => {
+        const id = Number(slot?.item?.id);
+        if (id > 0) return id;
+        const definitionId = Number(slot?.item?.definitionId);
+        return definitionId > 0 ? `d${definitionId}` : 0;
+      }).join();
+    const holdsOther = Boolean(existing && existing !== squad && typeof existing.setPlayers === "function");
+    if (holdsOther && layoutOf(existing) !== layoutOf(squad)) {
+      // Open native controllers and panels hold this object (the overview,
+      // its split parent, the slot action panel); replacing it under them
+      // can make a native action edit or save the wrong slot. Leave it, and
+      // let the caller ask for the challenge to be reopened.
+      return "layout-changed";
+    }
+    let adopted = false;
+    if (holdsOther && typeof squad.getPlayers === "function") {
+      const previous = (() => {
+        try { return existing.getPlayers().map((slot) => slot?.item ?? null); } catch { return null; }
+      })();
+      try {
+        const items = squad.getPlayers().map((slot) => slot?.item ?? null);
+        existing.removeAllItems?.(true);
+        existing.setPlayers(items, true);
+        adopted = cardsOf(existing) === cardsOf(squad);
+      } catch {}
+      if (!adopted) {
+        // Put the open squad back as it was rather than leave it half copied.
+        if (previous) {
+          try {
+            existing.removeAllItems?.(true);
+            existing.setPlayers(previous, true);
+          } catch {}
+        }
+        return "copy-failed";
+      }
+    }
+    if (!adopted) {
+      try { challenge.squad = squad; } catch {}
+    }
+    try {
+      const started = window.SBCChallengeStatus?.IN_PROGRESS;
+      if (started != null && challenge.hasNotStarted?.()) challenge.status = started;
+    } catch {}
+    try { challenge.onDataChange?.notify?.({ squad: challenge.squad }); } catch {}
+    return "adopted";
+  };
+
   const loadChallenge = async (challenge, useDao = false, options = {}) => {
     if (!challenge) return { data: null };
     if (challenge.isOneClickChallenge?.()) {
@@ -8760,6 +8982,12 @@
       if (!force && challenge.id === lastOpenedChallengeId) {
         return { data: null, skipped: true };
       }
+      const sbcFeature = window.UTServerSettingsRepository?.KEY?.SBC_ENABLED;
+      const disabledCode = window.UtasErrorCode?.SERVICE_IS_DISABLED ?? "SERVICE_IS_DISABLED";
+      if (sbcFeature != null && services.Configuration?.checkFeatureEnabled?.(sbcFeature) === false) {
+        // EA's service answers this way without a request.
+        return { success: false, status: disabledCode, error: { code: disabledCode }, data: { squad: null } };
+      }
       const inProgress = options?.inProgress ?? challenge.isInProgress?.() ?? false;
       result = await sbcApiCall(
         "loadChallenge.dao",
@@ -8769,25 +8997,29 @@
           ),
         { minGapMs: SBC_AUTOMATION_MIN_GAP_MS, maxAttempts: 2 },
       );
+      // One request per reload. The DAO answer carries only the squad (EA folds
+      // the requirements into its slots), so the service reload that used to
+      // follow could never add requirements. It did install the squad, which we
+      // now do from this answer the way EA's service does on a network load.
+      const loadedSquad = result?.data?.squad ?? null;
+      if (result?.success === true && loadedSquad) {
+        const adoption = adoptLoadedChallengeSquad(challenge, loadedSquad);
+        if (adoption !== "adopted") {
+          // EA answered, but its squad could not be put in place of the one
+          // open here. Readers still get EA's squad in data; anything that
+          // needs the entity hydrated sees a failure.
+          const code = adoption === "layout-changed" ? "EA_CHALLENGE_LAYOUT_CHANGED" : "EA_CHALLENGE_ADOPT_FAILED";
+          result = { ...result, success: false, error: { code }, adoption };
+        }
+      } else if (result?.error?.code === disabledCode || result?.error === disabledCode) {
+        try { services.Configuration?.setFeatureEnabled?.(sbcFeature, false); } catch {}
+      }
     } else {
       result = await sbcApiCall(
         "loadChallenge",
         () => observableReadToPromise(services.SBC.loadChallenge(challenge)),
         { minGapMs: SBC_AUTOMATION_MIN_GAP_MS, maxAttempts: 2 },
       );
-    }
-
-    const requirements = extractRequirements(result?.data ?? result);
-    if (!requirements && services.SBC?.loadChallenge) {
-      const fallback = await sbcApiCall(
-        "loadChallenge.fallback",
-        () => observableReadToPromise(services.SBC.loadChallenge(challenge)),
-        { minGapMs: SBC_AUTOMATION_MIN_GAP_MS, maxAttempts: 2 },
-      );
-      if (fallback?.data && !result?.data) result = fallback;
-      if (fallback?.data?.squad && !challenge.squad) {
-        challenge.squad = fallback.data.squad;
-      }
     }
 
     if (result?.data?.squad && !challenge.squad) {
@@ -11806,7 +12038,7 @@
   const consumedSubmissionIds = new Set();
   const SUBMISSION_GUARD_CODES = new Set([
     "EA_SUBMIT_IN_FLIGHT", "EA_SUBMIT_UNRESOLVED", "EA_SUBMIT_ALREADY_COMMITTED", "EA_SUBMIT_SETTLED",
-    "EA_SUBMIT_SAVE_PENDING",
+    "EA_SUBMIT_SAVE_PENDING", "EA_SUBMIT_CONTEXT_CHANGED",
   ]);
   // Squad saves EA's UI (or anything else) started for a challenge and that
   // have not settled. A submit consumes the server's squad as it is when the
@@ -11817,6 +12049,57 @@
   // without our flags does not mean the guard is missing; wrapping again
   // would nest the guard inside itself and refuse its own submission.
   const hookedSbcServices = new WeakSet();
+  // EA's submit service saves through this.saveChallenge and dispatches the
+  // submit from that save's callback: outside our queue and possibly after our
+  // own deadline. Our submit offers a context check for its next call, and
+  // enterNativeSubmission attaches it to the record it creates when it admits
+  // that call. The submission's own save (the one holding the record's save
+  // permit) reports a failure instead of its result once that check fails, so
+  // EA never sends the follow-up submit. The gate belongs to that save alone:
+  // refused attempts create no record, and other operations on the challenge,
+  // under this or another persona, are not affected.
+  // Keyed by challenge so a wrapper that defers the native call still finds
+  // it. Cleared when our submission resolves.
+  const pendingSubmissionContextChecks = new WeakMap();
+  // EAObservable delivers on a later task, so relaying through a second
+  // observable would leave a task between the check and EA's submit. Instead
+  // each observer EA attaches is wrapped: the check runs in the same callback
+  // that dispatches the submit.
+  const gateSubmissionSave = (response, record) => {
+    const isCurrent = record?.isCurrent;
+    if (typeof isCurrent !== "function" || typeof response?.observe !== "function") return response;
+    const gated = Object.create(response);
+    // One wrapper per (owner, callback), so EA's de-duplication still works.
+    const wrappers = new Map();
+    const wrap = (callback) => {
+      let wrapper = wrappers.get(callback);
+      if (!wrapper) {
+        wrapper = function (observer, result, ...more) {
+          let current = false;
+          try { current = isCurrent() === true; } catch {}
+          if (!current) {
+            log("info", "[EA Data] Submit stopped: the account or session changed during its save");
+          }
+          return callback.call(this, observer, current ? result : {
+            success: false, status: null, data: null, response: null,
+            error: { code: "EA_SUBMIT_CONTEXT_CHANGED", message: SUBMISSION_GUARD_MESSAGES.EA_SUBMIT_CONTEXT_CHANGED },
+          }, ...more);
+        };
+        wrappers.set(callback, wrapper);
+      }
+      return wrapper;
+    };
+    gated.observe = function (owner, callback, ...rest) {
+      response.observe(owner, typeof callback === "function" ? wrap(callback) : callback, ...rest);
+      return gated; // chained observers are gated too
+    };
+    for (const method of ["unobserve", "clearObservers", "dealloc"]) {
+      if (typeof response[method] === "function") {
+        gated[method] = (...args) => response[method](...args);
+      }
+    }
+    return gated;
+  };
   // Depth of fenced saves currently dispatching. A save re-entering the
   // fence from inside one (through a foreign wrapper) is that same save.
   const saveFence = { depth: 0 };
@@ -11846,6 +12129,8 @@
       "A squad save for this challenge is still in progress. Submit again once it has finished.",
     EA_SUBMIT_UNCONFIRMED:
       "EA accepted the submission without confirming it, so it may not have counted. Reload the web app before submitting again.",
+    EA_SUBMIT_CONTEXT_CHANGED:
+      "The EA account or session changed, so the submission was stopped. Check the challenge before submitting again.",
   };
   const refusedSubmissionObservable = (code) => {
     const observable = new EAObservable();
@@ -11971,7 +12256,18 @@
       savePermit: kind === "squad",
       setId: readNumeric(challenge?.setId), challengeId: readNumeric(challenge?.id), late: false,
       startedAt: Date.now(), dispatching: true,
+      isCurrent: null, // see gateSubmissionSave
     };
+    {
+      // Ours carries the session check; a native submit started by the user
+      // gets an identity check (account/persona), which survives EA's own
+      // re-authentication.
+      const offered = challenge && typeof challenge === "object" ? pendingSubmissionContextChecks.get(challenge) : null;
+      if (offered) pendingSubmissionContextChecks.delete(challenge);
+      const admittedKey = record.context?.key ?? null;
+      record.isCurrent = typeof offered === "function" ? offered
+        : () => admittedKey == null || getPriceActionContext().key === admittedKey;
+    }
     submissionStates.set(key, record);
     let response;
     try {
@@ -12017,7 +12313,7 @@
     if (refused) {
       out.refused = true;
       out.validation = { ok: false, code: res.error,
-        message: res.errorMessage || SUBMISSION_GUARD_MESSAGES[res.error] };
+        message: res.validation?.message || res.errorMessage || SUBMISSION_GUARD_MESSAGES[res.error] };
     } else if (kind === "unresolved") {
       out.unresolved = true;
       out.validation = { ok: false, code: "EA_SUBMIT_UNRESOLVED",
@@ -12109,6 +12405,12 @@
     }
     const chemistryEnabled = Boolean(services?.Chemistry?.isFeatureEnabled?.());
     let submittedItems = [];
+    // services.SBC.submitChallenge saves (synchronously, through its DAO) and
+    // dispatches the submit from the save's callback, outside our queue and
+    // possibly after our own deadline. Both DAO calls are fenced: they refuse
+    // once this submission's context, or the run's, is no longer current.
+    const isSubmissionContextCurrent = () =>
+      isPriceActionContextCurrent(purchaseContext) && !readWriteContextRefusal();
     const result = await runGuardedSubmission(challenge, () => sbcApiCall(
       "submitChallenge",
       () => {
@@ -12130,16 +12432,31 @@
         }
         // EA removes field items by pile and may reset the squad after submit.
         submittedItems = readSubmittedFieldItems(challenge);
-        return observableMutationToPromise(
-          services.SBC.submitChallenge(
-            challenge,
-            setEntity,
-            true,
-            chemistryEnabled,
-            true,
-            true,
-          ),
-        );
+        // Taken by enterNativeSubmission only if it admits this call; the
+        // record it creates keeps the check until EA settles the submission.
+        pendingSubmissionContextChecks.set(challenge, isSubmissionContextCurrent);
+        const clearOffer = () => {
+          if (pendingSubmissionContextChecks.get(challenge) === isSubmissionContextCurrent) {
+            pendingSubmissionContextChecks.delete(challenge);
+          }
+        };
+        let pending;
+        try {
+          pending = observableMutationToPromise(
+            services.SBC.submitChallenge(
+              challenge,
+              setEntity,
+              true,
+              chemistryEnabled,
+              true,
+              true,
+            ),
+          );
+        } catch (error) {
+          clearOffer();
+          throw error;
+        }
+        return pending.finally(clearOffer);
       },
       { minGapMs: SBC_AUTOMATION_SUBMIT_MIN_GAP_MS, maxAttempts: 1 },
     ));
@@ -13286,10 +13603,15 @@
       };
     };
 
-    const fetchMultiSolvePayload = () => window.eaData.getSolverPayload({
+    // Warm by default: Phase 1's rules still make the read hard on the first
+    // read in a session, after an account, persona or session change, and
+    // for any source our own changes left uncertain. Multi-solve applies exact
+    // planned IDs, so a card that went missing is refused, not swapped.
+    // Recovery after a missing card always reads hard.
+    const fetchMultiSolvePayload = ({ hard = false } = {}) => window.eaData.getSolverPayload({
       ignoreLoaned: true,
-      forcePlayersFetch: true,
-      preferWarmSnapshot: false,
+      forcePlayersFetch: hard,
+      preferWarmSnapshot: !hard,
       includeUnassigned: Boolean(getPoolSettingsFromInputs()?.useUnassigned),
     });
 
@@ -13387,7 +13709,7 @@
           ? `Stopped. Fetched ${solutions.length} solution(s).`
           : solutions.length
             ? `${solutions.length} solution(s) ready.` +
-              (pool.truncated ? " Candidate search capped at 2,000 items per pile." : "")
+              (describePointsPoolLimit(pool) ? ` ${describePointsPoolLimit(pool)}` : "")
             : "",
       );
     };
@@ -13407,6 +13729,7 @@
       }
 
       reset();
+      multiSolveOverlayState.solutionsContext = getPriceActionContext();
       const times = getTimes();
       multiSolveOverlayState.abortRequested = false;
       setRunning(true, { mode: "generating" });
@@ -13661,6 +13984,20 @@
       if (startedChallengeId == null) return;
       const solutions = multiSolveOverlayState?.solutions ?? [];
       if (!solutions.length) return;
+      const planContext = multiSolveOverlayState?.solutionsContext ?? null;
+      if (!planContext || !isPriceActionContextCurrent(planContext)) {
+        // Before any read, preflight or write.
+        multiSolveOverlayState.solutions = [];
+        multiSolveOverlayState.activeIndex = 0;
+        try { renderSolutions(); } catch {}
+        showToast({
+          type: "error",
+          title: "Squads Out Of Date",
+          message: "The EA account or session changed after these squads were generated. Generate them again.",
+          timeoutMs: 9000,
+        });
+        return;
+      }
       if (getConceptBackedSolutionCount(solutions, multiSolveOverlayState?.playerById ?? null) > 0) {
         showToast({
           type: "info",
@@ -13683,6 +14020,7 @@
 
       const pointsMode = Array.isArray(solutions[0]?.pointsBatches);
       multiSolveOverlayState.abortRequested = false;
+      sbcWriteContext = planContext;
       setRunning(true, { mode: "submitting" });
       setStatus(`Submitting 0 / ${solutions.length}...`);
       setProgress(0, solutions.length);
@@ -13736,7 +14074,7 @@
           });
           if (i + 1 < solutions.length) {
             setStatus(`(${i + 1}/${solutions.length}) Cooling down...`);
-            if (!(await delayAbortable(jitterMs(4500, 0.35), shouldAbort))) {
+            if (!(await delayAbortable(submitCooldownMs(true), shouldAbort))) {
               multiSolveOverlayState.abortRequested = true;
               break;
             }
@@ -13751,9 +14089,12 @@
             throw new Error("Challenge or EA account changed.");
           }
         };
-        const refreshApplyInventory = async () => {
-          clearPlayersSnapshotCache({ clearWarmLookup: true, bumpRevision: true });
-          const payload = await fetchMultiSolvePayload();
+        const refreshApplyInventory = async ({ hard = false } = {}) => {
+          // Always rebuild the filtered pool and active-squad protection: a
+          // card put into the active squad since generation must drop out.
+          // A warm refresh keeps the raw inventory.
+          clearPlayersSnapshotCache({ clearWarmLookup: true, bumpRevision: true, preserveRaw: !hard });
+          const payload = await fetchMultiSolvePayload({ hard });
           checkRunContext();
           applyPlayerById = buildMultiSolveItemLookup(payload.players);
           for (const id of consumedIds) applyPlayerById.delete(id);
@@ -13761,9 +14102,15 @@
         };
         if (!pointsMode && !shouldAbort()) {
           setStatus("Refreshing players before submission...");
-          await refreshApplyInventory();
+          // Hard, once per run: a warm read cannot see a card sold or used
+          // outside this tab since generation, and the exact-ID check can
+          // only refuse a card the inventory no longer lists.
+          await refreshApplyInventory({ hard: true });
         }
 
+        // The challenge entity, when the reload after the previous submit
+        // succeeded; the next apply then needs no reload of its own.
+        let hydratedEntity = null;
         for (let i = 0; !pointsMode && i < solutions.length; i += 1) {
           if (shouldAbort()) break;
           checkRunContext();
@@ -13774,12 +14121,27 @@
           const progressLabel = `(${i + 1}/${solutions.length})`;
           const applyAndSubmit = async (ids, slots) => {
             requireMultiSolvePlayerIds(ids, applyPlayerById);
+            // Used once: a retry after a failed apply reloads first.
+            const preHydrated = hydratedEntity === challengeEntity && Boolean(challengeEntity?.squad?.setPlayers);
+            hydratedEntity = null;
+            if (!preHydrated) {
+              // Apply would otherwise fall back to the squad object it
+              // already has, which may be an old or reset squad.
+              setStatus(`${progressLabel} Loading challenge...`);
+              const loaded = await loadChallenge(challengeEntity, true, { force: true });
+              checkRunContext();
+              if (loaded?.success !== true || !challengeEntity?.squad?.setPlayers) {
+                throw challengeReloadError(loaded);
+              }
+            }
             setStatus(`${progressLabel} Applying players...`);
             await applySolutionWithSelectedMode(challengeEntity, ids, {
               lookupKey: "id",
               slotSolution: slots ?? null,
               playerById: applyPlayerById,
               preserveExistingValid: false,
+              preHydratedChallenge: true,
+              exactIds: true,
             });
             if (!(await delayAbortable(jitterMs(350, 0.35), shouldAbort))) return null;
             checkRunContext();
@@ -13820,7 +14182,7 @@
             if (!isApplyPoolMissingError(error)) throw error;
             if (shouldAbort()) break;
             setStatus(`${progressLabel} Refreshing players and re-solving...`);
-            const payload = await refreshApplyInventory();
+            const payload = await refreshApplyInventory({ hard: true });
             if (shouldAbort()) break;
             const { safeRequirements, safeRequirementsNormalized } = buildSafeRequirements(payload);
             const { filteredPlayers, mergedFilters } = await getFilteredPlayersForSolve(payload, startedChallengeId);
@@ -13865,7 +14227,12 @@
           });
 
           setStatus(`(${i + 1}/${solutions.length}) Cooling down...`);
-          if (!(await delayAbortable(jitterMs(4500, 0.35), shouldAbort))) {
+          if (
+            !(await delayAbortable(
+              submitCooldownMs(i + 1 < solutions.length),
+              shouldAbort,
+            ))
+          ) {
             multiSolveOverlayState.abortRequested = true;
             break;
           }
@@ -13880,8 +14247,11 @@
             );
           } catch {}
           try {
+            // After the set refresh: EA's refresh can reset a repeatable
+            // challenge and clear its squad on this same entity.
             setStatus(`(${i + 1}/${solutions.length}) Refreshing...`);
-            await loadChallenge(challengeEntity, true, { force: true });
+            const reloaded = await loadChallenge(challengeEntity, true, { force: true });
+            if (reloaded?.success === true && challengeEntity?.squad) hydratedEntity = challengeEntity;
           } catch {}
           refreshOpenChallengeUI(challengeEntity);
         }
@@ -13930,6 +14300,7 @@
           timeoutMs: 9000,
         });
       } finally {
+        sbcWriteContext = null;
         exitSbcAutomation();
         setRunning(false);
         setProgress(null, null);
@@ -16853,6 +17224,7 @@
     };
 
     const reset = ({ preserveConfig = false } = {}) => {
+      setSolveOverlayState.planIdentityKey = null;
       setSolveOverlayState.entries = [];
       setSolveOverlayState.cycleResults = [];
       setSolveOverlayState.playerById = null;
@@ -16953,6 +17325,9 @@
           settings,
           isCurrent: () => !shouldAbort(),
           closedMessage: "Stopped.",
+          onIncomplete: (reason) => showToast({
+            type: "info", title: `${challengeName}: partial candidate list`, message: reason, timeoutMs: 7000,
+          }),
         });
         pools.set(key, pool);
       }
@@ -17035,6 +17410,7 @@
       }
 
       reset({ preserveConfig: true });
+      setSolveOverlayState.planIdentityKey = getPriceActionContext().key;
       setSolveOverlayState.challengeId =
         startedChallengeId == null ? null : String(startedChallengeId);
       setSolveOverlayState.setId = String(startedSetId);
@@ -18039,6 +18415,17 @@
         });
       }
 
+      const runIdentityKey = getPriceActionContext().key;
+      const plannedIdentityKey = setSolveOverlayState.planIdentityKey ?? null;
+      if (plannedIdentityKey && plannedIdentityKey !== runIdentityKey) {
+        showToast({
+          type: "info",
+          title: "Plan From Another Account",
+          message: "These squads were planned for another EA account or persona. Solve the set again.",
+          timeoutMs: 8000,
+        });
+        return;
+      }
       setSolveOverlayState.abortRequested = false;
       setRunning(true, { mode: "submitting" });
       setStatus(`Submitting 0 / ${solvedEntries.length}...`);
@@ -18049,6 +18436,7 @@
       let completedWithoutError = false;
       let shouldExitSetView = false;
       enterSbcAutomation();
+      const releaseRunIdentity = holdRunIdentity(plannedIdentityKey ?? runIdentityKey);
       try {
         const setEntity = await ensureSbcSetById(startedSetId);
         if (!setEntity) throw new Error("SBC set not found");
@@ -18145,7 +18533,12 @@
                   if (b + 1 < parts.length) await delayMs(jitterMs(1500, 0.3));
                 }
               } else {
-              await loadChallenge(challengeEntity, true, { force: true });
+              const setLoaded = await loadChallenge(challengeEntity, true, { force: true });
+              // Apply is told the challenge is hydrated, so a failed or
+              // refused reload (including a layout change) stops here.
+              if (setLoaded?.success !== true || !challengeEntity?.squad?.setPlayers) {
+                throw challengeReloadError(setLoaded);
+              }
               setStatus(
                 multiSetEnabled
                   ? `(Cycle ${batch.cycleIndex}) (${i + 1}/${batchEntries.length}) Applying ${challengeName}...`
@@ -18217,7 +18610,14 @@
                   ? `(Cycle ${batch.cycleIndex}) (${i + 1}/${batchEntries.length}) Cooling down...`
                   : `(${i + 1}/${batchEntries.length}) Cooling down...`,
               );
-              if (!(await delayAbortable(jitterMs(4500, 0.35), shouldAbort))) {
+              if (
+                !(await delayAbortable(
+                  submitCooldownMs(
+                    i + 1 < batchEntries.length || c + 1 < cycleBatches.length,
+                  ),
+                  shouldAbort,
+                ))
+              ) {
                 setSolveOverlayState.abortRequested = true;
                 break;
               }
@@ -18238,6 +18638,7 @@
                 challengeError,
               );
               const errMsg = String(challengeError?.message ?? "");
+              let failMessage = errMsg;
               const isRateLimit = /rate.?limit|status\s*429/i.test(errMsg);
               if (isRateLimit) {
                 throw challengeError;
@@ -18286,7 +18687,10 @@
                   });
                   const reSolvePlayers = reSolveContext.filteredPlayers;
                   const reSolveFilters = reSolveContext.solverFilters;
-                  await loadChallenge(challengeEntity, true, { force: true });
+                  const reSolveLoad = await loadChallenge(challengeEntity, true, { force: true });
+                  if (reSolveLoad?.success !== true || !challengeEntity?.squad?.setPlayers) {
+                    throw challengeReloadError(reSolveLoad);
+                  }
                   const reSolveLoaded = challengeEntity;
                   const reSolveSnapshot = buildRequirementsSnapshot(
                     challengeEntity,
@@ -18385,7 +18789,13 @@
                       : `(${i + 1}/${batchEntries.length}) Cooling down...`,
                   );
                   if (
-                    !(await delayAbortable(jitterMs(4500, 0.35), shouldAbort))
+                    !(await delayAbortable(
+                      submitCooldownMs(
+                        i + 1 < batchEntries.length ||
+                          c + 1 < cycleBatches.length,
+                      ),
+                      shouldAbort,
+                    ))
                   ) {
                     setSolveOverlayState.abortRequested = true;
                     break;
@@ -18403,18 +18813,23 @@
                   continue;
                 } catch (retryError) {
                   log("debug", "[EA Data] Smart re-solve failed", retryError);
+                  // A refused reload (for example a layout change) is what
+                  // the user has to act on, so it replaces the first error.
+                  if (retryError?.code === "EA_CHALLENGE_RELOAD_FAILED" && retryError.message) {
+                    failMessage = retryError.message;
+                  }
                 }
               }
               // Unrecoverable or re-solve failed - skip this challenge.
               entry.submitState = "failed";
-              entry.reason = errMsg || "Apply/submit failed.";
+              entry.reason = failMessage || "Apply/submit failed.";
               processedEntries += 1;
               setProgress(processedEntries, solvedEntries.length);
               renderEntries();
               showToast({
                 type: "error",
                 title: "Challenge Skipped",
-                message: `${challengeName}: ${errMsg || "apply failed"}`,
+                message: `${challengeName}: ${failMessage || "apply failed"}`,
                 timeoutMs: 7000,
               });
               continue;
@@ -18590,6 +19005,7 @@
           timeoutMs: 9000,
         });
       } finally {
+        releaseRunIdentity();
         exitSbcAutomation();
         setRunning(false);
         setProgress(null, null);
@@ -22493,12 +22909,18 @@
           isCompleted: Boolean(hydratedChallenge?.isCompleted?.()),
         };
       };
-      if (!hydratedChallenge?.squad || !useStoredChallenge) {
+      // Always re-read: a stored entity can hold an older squad or layout than
+      // the one the plan was built from, and the apply below is told the
+      // challenge is hydrated.
+      {
         notifyPhase("loading", `Loading ${challengeName}...`);
         try {
           const loaded = await loadChallenge(hydratedChallenge, true, {
             force: true,
           });
+          // The apply below treats any squad object as hydrated, and the
+          // entity keeps its old one when the reload fails or is refused.
+          if (loaded?.success !== true) throw challengeReloadError(loaded);
           if (!hydratedChallenge?.squad && loaded?.squad) {
             try {
               hydratedChallenge.squad = loaded.squad;
@@ -22717,6 +23139,9 @@
           excludedIds,
           isCurrent: () => !sequenceSolveOverlayState?.abortRequested,
           closedMessage: "Sequence stopped.",
+          onIncomplete: (reason) => showToast({
+            type: "info", title: "Partial candidate list", message: reason, timeoutMs: 7000,
+          }),
         });
       } catch (error) {
         return skip(
@@ -22931,6 +23356,18 @@
         const loaded = await loadChallenge(challengeEntity, true, {
           force: true,
         });
+        if (loaded?.success !== true) {
+          // Planning against EA's loaded squad while the entity keeps another
+          // would reserve cards for a squad that can't be applied.
+          const message = challengeReloadError(loaded).message;
+          markRunProgressPhase(sequenceSolveOverlayState?.runState, progressAttemptKey, "failed");
+          return {
+            status: "failed",
+            code: "LOAD_FAILED",
+            message: `${challengeName}: ${message}`,
+            failureContext: buildFailureContext({ source: "challenge-data", reason: message, phase: "loading" }),
+          };
+        }
         snapshot = buildRequirementsSnapshot(
           challengeEntity,
           loaded?.data ?? loaded,
@@ -23313,6 +23750,7 @@
 
       sequenceSolveOverlayState.usedSummaryIndex = 0;
       sequenceSolveOverlayState.runState = buildInitialRunState(activePlan);
+      sequenceSolveOverlayState.runIdentityKey = getPriceActionContext().key;
       sequenceSolveOverlayState.pendingSequenceSubmissions = [];
       sequenceSolveOverlayState.pendingSequenceRunContext = null;
       sequenceSolveOverlayState.runtimeStatusText = "Preparing solver...";
@@ -23365,6 +23803,7 @@
           throw new Error("Sequence solver is disabled by feature flag.");
         }
         enterSbcAutomation();
+        sequenceSolveOverlayState.releaseRunIdentity = holdRunIdentity(sequenceSolveOverlayState.runIdentityKey);
         const bridgeReady = await initSolverBridge();
         if (!bridgeReady) {
           throw new Error("Solver bridge is not ready.");
@@ -23787,6 +24226,8 @@
           timeoutMs: 8000,
         });
       } finally {
+        try { sequenceSolveOverlayState.releaseRunIdentity?.(); } catch {}
+        sequenceSolveOverlayState.releaseRunIdentity = null;
         exitSbcAutomation();
         sequenceSolveOverlayState.running = false;
         render();
@@ -23815,6 +24256,16 @@
           title: "Concept Players Need Purchase",
           message:
             "One or more queued sequence squads includes concept players. Buy or replace them before submitting.",
+          timeoutMs: 8000,
+        });
+        return;
+      }
+      const plannedIdentityKey = sequenceSolveOverlayState?.runIdentityKey ?? null;
+      if (plannedIdentityKey && plannedIdentityKey !== getPriceActionContext().key) {
+        showToast({
+          type: "info",
+          title: "Plan From Another Account",
+          message: "These squads were planned for another EA account or persona. Solve the sequence again.",
           timeoutMs: 8000,
         });
         return;
@@ -23872,6 +24323,7 @@
       let hardFailure = null;
       try {
         enterSbcAutomation();
+        sequenceSolveOverlayState.releaseRunIdentity = holdRunIdentity(plannedIdentityKey ?? getPriceActionContext().key);
         const bridgeReady = await initSolverBridge();
         if (!bridgeReady) {
           throw new Error("Solver bridge is not ready.");
@@ -24026,6 +24478,8 @@
           timeoutMs: 8000,
         });
       } finally {
+        try { sequenceSolveOverlayState.releaseRunIdentity?.(); } catch {}
+        sequenceSolveOverlayState.releaseRunIdentity = null;
         exitSbcAutomation();
         sequenceSolveOverlayState.running = false;
         render();
@@ -33847,7 +34301,66 @@
     return true;
   };
 
+  // EA's slot Remove looks the panel's card up in the panel's squad and then
+  // saves the challenge, even when that card is no longer in any slot (a
+  // reload copied the server's card in while the panel stayed open). That save
+  // would overwrite whatever the server now holds with this tab's copy, so a
+  // Remove whose card is not in the squad does nothing.
+  const hookSlotActionRemoveGuard = () => {
+    if (typeof UTSlotActionPanelViewController === "undefined") return false;
+    const proto = UTSlotActionPanelViewController.prototype;
+    const original = proto?.removeItemFromSquad;
+    if (typeof original !== "function") return false;
+    if (original.__eaDataRemoveGuard) return true;
+    const guarded = function (...args) {
+      // Stale means: the panel's card is in no player slot, and the slot the
+      // panel was opened on now holds a different card (a reload copied the
+      // server's card in). The players are scanned directly, because EA's
+      // getSlot(item) can match the empty manager slot for a placeholder id.
+      // An emptied slot is left to EA, as before.
+      // EA removes by the index it finds in the panel's squad but removes from
+      // and saves the challenge's squad, so a panel whose squad is no longer
+      // the challenge's (EA's own reload swapped it) is stale too.
+      let stale = false;
+      try {
+        if (this.challenge && this.squad && this.item) {
+          if (this.challenge.squad && this.challenge.squad !== this.squad) {
+            stale = true;
+          } else {
+            const cardKey = (item) => {
+              const id = Number(item?.id);
+              if (id > 0) return String(id);
+              const definitionId = Number(item?.definitionId);
+              return definitionId > 0 ? `d${definitionId}` : null;
+            };
+            const players = this.squad.getPlayers?.() ?? [];
+            const id = Number(this.item.id);
+            const present = players.some((slot) =>
+              slot?.item === this.item || (id > 0 && Number(slot?.item?.id) === id));
+            if (!present && Number.isInteger(this.slot) && this.slot >= 0) {
+              const otherKey = cardKey(this.squad.getSlot(this.slot)?.item);
+              stale = otherKey != null && otherKey !== cardKey(this.item);
+            }
+          }
+        }
+      } catch { stale = false; }
+      if (stale) {
+        log("info", "[EA Data] Remove skipped: the card is no longer in this squad");
+        try {
+          showToast({ type: "info", title: "Squad Changed",
+            message: "That card is no longer in the squad. Reopen the challenge to see the current squad." });
+        } catch {}
+        return undefined;
+      }
+      return original.apply(this, args);
+    };
+    Object.defineProperty(guarded, "__eaDataRemoveGuard", { value: true });
+    proto.removeItemFromSquad = guarded;
+    return true;
+  };
+
   const hookSlotActionPanelView = () => {
+    try { hookSlotActionRemoveGuard(); } catch {}
     if (slotActionPanelHooked) return true;
     if (typeof UTSlotActionPanelView === "undefined") return false;
     const proto = UTSlotActionPanelView.prototype;
@@ -35573,6 +36086,7 @@
     excludedIds = new Set(),
     isCurrent = () => true,
     closedMessage = "Points SBC closed. Selection was not changed.",
+    onIncomplete = null, // (reason) => void, for callers without their own status line
   }) => {
     const selected = excludedIds instanceof Set ? excludedIds : new Set();
     const limit = Math.max(1, readNumeric(selectionLimit) ?? 1);
@@ -35587,18 +36101,22 @@
     if (!tabs || !piles) throw new Error("EA's points player-search hooks are unavailable.");
     const sources = settings.onlyStorage ? ["storage"] : ["storage", "club"];
     let truncated = false;
+    let stalled = false;
+    const scanCap = 2000;
+    const pageSize = limit * 2 + 1;
     for (const source of sources) {
       const tab = source === "storage" ? tabs.STORAGE : tabs.CLUB;
+      const seenIds = new Set();
       let offset = 0;
       let finished = false;
-      while (!finished && offset < 2000) {
+      while (!finished && offset < scanCap) {
         if (!isCurrent()) throw new Error(closedMessage);
         const criteria = new window.UTSearchCriteriaDTO();
         criteria.sbcChallengeId = challenge.id;
         criteria.pileSearchType = source === "storage" ? piles.STORAGE : piles.CLUB;
         criteria.sort = window.SearchSortOrder.ASCENDING;
         criteria.untradeables = window.SearchUntradeables.DEFAULT;
-        criteria.count = offset === 0 ? limit * 2 + 1 : limit + 1;
+        criteria.count = Math.min(pageSize, scanCap - offset);
         criteria.offset = offset;
         if (services.Item.isFavoritePlayersEnabled()) criteria.isFavorite = false;
         const response = await sbcApiCall("points.eligiblePlayers", () =>
@@ -35608,7 +36126,12 @@
           throw new Error(`EA ${source} eligible-player search failed (${response?.status ?? response?.error ?? "no response"}). Selection was not changed.`);
         }
         const items = response.data.items;
+        let newItems = 0;
         for (const item of items) {
+          if (!seenIds.has(String(item.id))) {
+            seenIds.add(String(item.id));
+            newItems += 1;
+          }
           if (selected.has(String(item.id)) || item.concept || item.isFavorite ||
               item.isLimitedUse?.() || item.isEnrolledInAcademy?.() ||
               activeDefinitions.has(String(item.definitionId)) ||
@@ -35618,10 +36141,14 @@
           candidates.set(String(item.id), { item, player, tab });
         }
         offset += items.length;
-        finished = Boolean(response.data.retrievedAll) || items.length === 0;
+        // EA's DAO reports retrievedAll for any page shorter than requested,
+        // including a server-clamped page, so a short page is not the end.
+        // Stop on an empty page, or on a page of only repeated items.
+        if (items.length > 0 && newItems === 0) stalled = true;
+        finished = items.length === 0 || newItems === 0;
         if (!finished) await delayMs(300);
       }
-      if (!finished) truncated = true;
+      if (!finished || stalled) truncated = true;
     }
     const { filteredPlayers } = filterPlayersBySolverPoolSettings(
       [...candidates.values()].map(entry => entry.player), settings);
@@ -35631,8 +36158,20 @@
       storageFill: readStorageFill(storageCandidates),
     });
     if (!isCurrent()) throw new Error(closedMessage);
-    return { candidates, players: filteredPlayers, truncated, costModel };
+    const truncatedReason = stalled ? "stalled" : truncated ? "cap" : null;
+    const result = { candidates, players: filteredPlayers, truncated, truncatedReason, costModel };
+    if (truncated) {
+      log("warn", "[EA Data] Points candidate search incomplete " + JSON.stringify({ reason: truncatedReason }));
+      try { onIncomplete?.(describePointsPoolLimit(result)); } catch {}
+    }
+    return result;
   };
+
+  // Why a Points candidate search is incomplete, for status lines; "" when complete.
+  const describePointsPoolLimit = (pool) =>
+    pool?.truncatedReason === "stalled"
+      ? "EA kept returning the same players, so the candidate search stopped early."
+      : pool?.truncated ? "Candidate search capped at 2,000 items per pile." : "";
 
   // Requirements-panel snapshot for a points challenge, which has no squad rules.
   const buildPointsRequirementsSnapshot = (challenge) => {
@@ -36051,7 +36590,7 @@
             result.cheaperThanSingleSubmission
               ? `Spreading this over ${result.plannedBatches} submissions is cheaper than one. This is the first; ${result.remainingAfterSelection} points remain after it.`
               : `${result.remainingAfterSelection} points still needed. Review this batch or adjust settings.`) +
-          (pool.truncated ? " Candidate search capped at 2,000 items per pile." : "") +
+          (describePointsPoolLimit(pool) ? ` ${describePointsPoolLimit(pool)}` : "") +
           ` Chosen by card value (${pool.costModel?.priced ?? 0}/${pool.costModel?.total ?? 0} priced live, rest from rating floors).` +
           (pool.costModel?.storagePressure ? " Storage is nearly full, so storage cards were preferred." : "");
         actions.dataset.result = JSON.stringify({ ...result, totalSelectedScore: model.getSelectedScore(), totalSelectedCount: model.getSelectedCount(), candidates: pool.players.length, poolTruncated: pool.truncated });

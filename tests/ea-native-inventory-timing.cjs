@@ -13,6 +13,8 @@ const bundles = path.resolve(process.env.EA_WEBAPP_DIR || path.join(root, 'artif
 const bridgeRoot = path.resolve(process.env.EA_BRIDGE_ROOT || root);
 const base = 'https://www.ea.com/ea-sports-fc/ultimate-team/web-app/';
 const rttMs = Number(process.env.EA_TIMING_RTT_MS || 150);
+// The bridge starts in experimental-hybrid; EA_TIMING_APPLY_MODE=default times the other mode.
+const applyMode = process.env.EA_TIMING_APPLY_MODE || 'experimental-hybrid';
 
 async function run() {
   const source = fs.readFileSync(path.join(bridgeRoot, 'page/ea-data-bridge.js'), 'utf8');
@@ -55,7 +57,7 @@ async function run() {
           multiSolveOverlayState.syncPoolSettings({
             ...getDefaultSolverSettings(), excludeSpecial: false, useEvolutionPlayers: true,
           });
-          Object.assign(multiSolveOverlayState, { playerById, solutions });
+          Object.assign(multiSolveOverlayState, { playerById, solutions, solutionsContext: getPriceActionContext() });
           multiSolveOverlayState.startBtn.disabled = false;
           return multiSolveOverlayState;
         },
@@ -64,7 +66,7 @@ async function run() {
     await page.waitForFunction(() => window.timingTest || false, null, { timeout: 10000 })
       .catch(error => { throw new Error(`${error.message}\n${pageErrors.join('\n')}`); });
 
-    const probe = async rtt => {
+    const probe = async (rtt, mode) => {
       const api = window.timingTest;
       const makePlayer = (id, pile) => ({
         id, pile, assetId: 200000 + id, resourceId: 200000 + id, itemType: 'player',
@@ -103,7 +105,10 @@ async function run() {
             data = { auctionInfo: [...server.transfer.values()].map(itemData => ({ itemData, tradeId: itemData.id + 10000, expires: -1 })) };
           } else if (source) {
             const start = Number(body?.start ?? 0);
-            data = { itemData: [...server[source].values()].slice(start, start + Number(body?.count ?? 90)) };
+            // Honour the club search's definition filter, as EA's server does.
+            const defIds = body?.defId ? new Set(String(body.defId).split(',').map(Number)) : null;
+            const pool = [...server[source].values()].filter(item => !defIds || defIds.has(item.resourceId));
+            data = { itemData: pool.slice(start, start + Number(body?.count ?? 90)) };
           } else if (/\/sbs\/challenge\/42(\/squad)?$/.test(requestPath)) {
             if (method === HttpRequestMethod.PUT && body?.players) {
               saved = body.players.filter(slot => slot.itemData.id > 0);
@@ -138,7 +143,10 @@ async function run() {
           const key = r.requestPath.replace(/^.*\/fc27/, '').replace(/\d+/g, '#') + ' ' + (r.method ?? 'GET');
           kinds[key] = (kinds[key] || 0) + 1;
         }
-        return { label, requests: slice.length, ms: Math.round(performance.now() - t0), kinds, error };
+        // Per-request timeline (ms from the step's start), for attributing time to
+        // network, pacing and cooldowns.
+        const trace = slice.map(r => `${Math.round(r.at - t0)} ${r.requestPath.replace(/^.*\/fc27/, '').replace(/\d+/g, '#')} ${r.method ?? 'GET'}`);
+        return { label, requests: slice.length, ms: Math.round(performance.now() - t0), kinds, error, trace };
       };
       const rows = [];
       const payload = () => window.eaData.getSolverPayload({ excludeActiveSquad: false, forcePlayersFetch: true, preferWarmSnapshot: true });
@@ -157,10 +165,10 @@ async function run() {
       };
       saved = [{ index: 0, itemData: { id: 100001 } }];
       challenge.squad = (await api.observableToPromise(services.SBC.sbcDAO.loadChallenge(42, true))).data.squad;
-      api.setApplyMode('default');
+      api.setApplyMode(mode);
       const eleven = from => range(from, 11);
       const lookup = list => new Map(list.map(id => [String(id), { id, definitionId: 200000 + id, isActiveSquadDef: true }]));
-      rows.push(await measure('single solve: apply 11 club cards (default mode)', () =>
+      rows.push(await measure(`single solve: apply 11 club cards (${mode} mode)`, () =>
         api.applySolutionWithSelectedMode(challenge, eleven(100002), {
           playerById: lookup(eleven(100002)), preserveExistingValid: false, preHydratedChallenge: true })));
       rows.push(await measure('single solve: submit', () => api.submitSbcChallenge(challenge)));
@@ -178,7 +186,17 @@ async function run() {
       const plans = [eleven(100020), eleven(100040), eleven(100060)];
       const planLookup = lookup(plans.flat());
       let status = null;
-      rows.push(await measure('multi-solve: submit 3 planned squads (refresh, 3 x apply + submit, cooldowns)', async () => {
+      // A repeatable challenge completes on each submit, and EA's set refresh
+      // resets it: NOT_STARTED with no squad, on the same entity.
+      challenge.isInProgress = function () { return this.status === 'IN_PROGRESS'; };
+      challenge.hasNotStarted = function () { return this.status === 'NOT_STARTED'; };
+      const requestChallengesForSet = services.SBC.requestChallengesForSet.bind(services.SBC);
+      services.SBC.requestChallengesForSet = (...args) => {
+        const observable = requestChallengesForSet(...args);
+        observable.observe(challenge, () => { challenge.status = 'NOT_STARTED'; challenge.squad = null; });
+        return observable;
+      };
+      rows.push(await measure('multi-solve: submit 3 planned squads (refresh, 3 x apply + submit, cooldowns, repeat reset)', async () => {
         const state = api.seedMultiSolve(challenge, planLookup, plans.map(solutionIds => ({ solutionIds })));
         state.startBtn.click();
         const deadline = Date.now() + 170000;
@@ -188,14 +206,14 @@ async function run() {
       rows.at(-1).status = status;
       return rows;
     };
-    await page.addScriptTag({ content: `(${probe})(${rttMs}).then(
+    await page.addScriptTag({ content: `(${probe})(${rttMs}, ${JSON.stringify(applyMode)}).then(
       result => { window.timingResult = { result }; },
       error => { window.timingResult = { error: error.stack || String(error) }; });` });
     const handle = await page.waitForFunction(() => window.timingResult || false, null, { timeout: 240000 })
       .catch(error => { throw new Error(`${error.message}\n${pageErrors.join('\n')}`); });
     const { error, result } = await handle.jsonValue();
     if (error) throw new Error(error);
-    console.log(JSON.stringify({ bridgeRoot, rttMs, rows: result, pageErrors }, null, 2));
+    console.log(JSON.stringify({ bridgeRoot, rttMs, applyMode, rows: result, pageErrors }, null, 2));
     for (const row of result) console.log(`${String(row.ms).padStart(7)} ms  ${String(row.requests).padStart(3)} req  ${row.label}${row.error ? `  (error: ${row.error})` : ''}`);
   } finally {
     await browser.close();

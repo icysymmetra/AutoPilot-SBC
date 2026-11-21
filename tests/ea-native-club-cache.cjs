@@ -57,7 +57,7 @@ async function run() {
           multiSolveOverlayState.syncPoolSettings({
             ...getDefaultSolverSettings(), excludeSpecial: false, useEvolutionPlayers: true,
           });
-          Object.assign(multiSolveOverlayState, { playerById, solutions });
+          Object.assign(multiSolveOverlayState, { playerById, solutions, solutionsContext: getPriceActionContext() });
           multiSolveOverlayState.startBtn.disabled = false;
           return multiSolveOverlayState;
         },
@@ -95,6 +95,7 @@ async function run() {
       const requests = [];
       const submitAttempts = [];
       let missingAtSubmit = null;
+      let failChallengeLoads = false; // challenge reloads (non-PUT) return 404
       let saved = [];
       services.UTUtasRequestQueue.send = req => {
         const requestPath = String(req.path || req._path || req.url || '');
@@ -117,7 +118,9 @@ async function run() {
             const count = Number(body?.count ?? 90);
             data = { itemData: [...server[source].values()].slice(start, start + count) };
           } else if (requestPath.endsWith('/sbs/challenge/42/squad') || requestPath.endsWith('/sbs/challenge/42')) {
-            if (method === HttpRequestMethod.PUT && body?.players) {
+            if (method !== HttpRequestMethod.PUT && failChallengeLoads) {
+              data = null;
+            } else if (method === HttpRequestMethod.PUT && body?.players) {
               saved = body.players.filter(slot => slot.itemData.id > 0);
               data = {};
             } else if (method === HttpRequestMethod.PUT) {
@@ -286,6 +289,74 @@ async function run() {
           !server.club.has(replacementId) && !server.club.has(5004) && /Submitted 2 \/ 2/.test(successStatus) &&
           JSON.stringify(submitAttempts.slice(attemptsBefore)) === JSON.stringify([[5003], [replacementId], [5004]]),
           { successStatus, attempts: submitAttempts.slice(attemptsBefore), lastRequests: requests.slice(-15) });
+
+        // Review finding 2: with an old squad still on the entity, a failed
+        // reload must stop the apply before any save.
+        const ownedPlan = { solutionIds: [5150] };
+        const ownedLookup = new Map([['5150', { id: 5150, definitionId: 205150 }]]);
+        const runSeeded = async (lookup, solutions) => {
+          const state = window.inventoryTest.seedMultiSolve(challenge, lookup, solutions);
+          state.startBtn.click();
+          const end = Date.now() + 55000;
+          while (state.running && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 50));
+          return state;
+        };
+        const saves = from => requests.slice(from).filter(req =>
+          req.method === HttpRequestMethod.PUT && req.requestPath.endsWith('/sbs/challenge/42/squad')).length;
+        const oldSquad = challenge.squad;
+        failChallengeLoads = true;
+        const reloadBefore = requests.length;
+        const reloadState = await runSeeded(ownedLookup, [ownedPlan]);
+        failChallengeLoads = false;
+        check('multi-solve writes nothing when the challenge reload fails, even with an old squad on the entity',
+          Boolean(oldSquad) && saves(reloadBefore) === 0 && /could not be reloaded/.test(reloadState.statusEl.textContent) &&
+            server.club.has(5150),
+          { hadOldSquad: Boolean(oldSquad), saves: saves(reloadBefore), status: reloadState.statusEl.textContent });
+
+        // Review finding 3: a plan made under one EA session is refused under
+        // another, before any request.
+        const originalSession = services.Authentication.getUtasSession;
+        services.Authentication.getUtasSession = () => ({ id: 'session-generated' });
+        const state = window.inventoryTest.seedMultiSolve(challenge, ownedLookup, [ownedPlan]);
+        services.Authentication.getUtasSession = () => ({ id: 'session-later' });
+        const sessionBefore = requests.length;
+        state.startBtn.click();
+        await new Promise(resolve => setTimeout(resolve, 300));
+        const sentAfterSwitch = requests.length - sessionBefore;
+        check('multi-solve refuses a plan generated under another EA session before any request',
+          sentAfterSwitch === 0 && !state.running && state.solutions.length === 0 && server.club.has(5150),
+          { sent: sentAfterSwitch, running: state.running, solutionsLeft: state.solutions.length });
+        services.Authentication.getUtasSession = originalSession;
+
+        // Review round 2, finding 1: the session changes inside the apply,
+        // after the run's own context checks and just before its save (apply
+        // clears the squad with removeAllItems() right before setPlayers and
+        // the save; the reload's in-place copy passes an argument). The save
+        // must be refused at dispatch.
+        services.Authentication.getUtasSession = () => ({ id: 'session-run' });
+        const midState = window.inventoryTest.seedMultiSolve(challenge, ownedLookup, [ownedPlan]);
+        let switchedInApply = false;
+        const squadProto = Object.getPrototypeOf(challenge.squad);
+        const originalRemoveAll = squadProto.removeAllItems;
+        squadProto.removeAllItems = function (...args) {
+          if (!args.length && !switchedInApply) {
+            switchedInApply = true;
+            services.Authentication.getUtasSession = () => ({ id: 'session-mid-run' });
+          }
+          return originalRemoveAll.apply(this, args);
+        };
+        const midBefore = requests.length;
+        midState.startBtn.click();
+        const midEnd = Date.now() + 55000;
+        while (midState.running && Date.now() < midEnd) await new Promise(resolve => setTimeout(resolve, 50));
+        const midSubmits = requests.slice(midBefore).filter(req =>
+          req.method === HttpRequestMethod.PUT && req.requestPath.endsWith('/sbs/challenge/42')).length;
+        squadProto.removeAllItems = originalRemoveAll;
+        check('multi-solve refuses every write at dispatch once the EA session changes mid-run',
+          switchedInApply && saves(midBefore) === 0 && midSubmits === 0 && server.club.has(5150),
+          { switched: switchedInApply, saves: saves(midBefore), submits: midSubmits,
+            status: midState.statusEl.textContent });
+        services.Authentication.getUtasSession = originalSession;
       }
       return { checks, observations };
     };

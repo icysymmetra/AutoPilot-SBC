@@ -81,12 +81,15 @@ test('directed concept placement preserves null field slots and rejects genuinel
 
 test('reload after a successful save explicitly loads the in-progress squad instead of the old empty state', async () => {
   const calls = [], squad = { getPlayers: () => [{ id: 1 }] };
-  const api = bridge(['loadChallenge'], { lastOpenedChallengeId: 0,
+  const api = bridge(['adoptLoadedChallengeSquad', 'loadChallenge'], { lastOpenedChallengeId: 0, window: {},
     services: { SBC: { sbcDAO: { loadChallenge: (id, inProgress) => {
       calls.push(inProgress); return { success: inProgress, status: inProgress ? 200 : 403, data: inProgress ? { squad } : null };
     } } } }, sbcApiCall: async (label, factory) => factory(), observableReadToPromise: async result => result,
     extractRequirements: () => [], SBC_AUTOMATION_MIN_GAP_MS: 0,
   });
-  const result = await api.loadChallenge({ id: 168, isInProgress: () => false }, true, { force: true, inProgress: true });
+  const challenge = { id: 168, isInProgress: () => false };
+  const result = await api.loadChallenge(challenge, true, { force: true, inProgress: true });
   assert.equal(result.status, 200); assert.equal(result.data.squad, squad); assert.deepEqual(calls, [true]);
+  // One request per reload; the loaded squad is installed on the challenge.
+  assert.equal(challenge.squad, squad);
 });

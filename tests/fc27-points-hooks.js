@@ -80,7 +80,7 @@ test('points candidate search uses challenge eligibility for club and storage an
     window: { UTSearchCriteriaDTO: class {}, OneClickSBCWorkAreaTab: { CLUB: 0, STORAGE: 1 }, PileSearchType: { CLUB: 7, STORAGE: 10 }, SearchSortOrder: { ASCENDING: 1 }, SearchUntradeables: { DEFAULT: 0 } },
     services: { Item: { isFavoritePlayersEnabled: () => true }, Club: { search(criteria) { requests.push(criteria); return { success: true, data: { retrievedAll: true, items: [
       { id: 1, sbsScore: 20 }, { id: 2, definitionId: 900, sbsScore: 20 }, { id: 3, sbsScore: 35 },
-    ] } }; } }, SBC: { isItemInSquad: () => false } },
+    ].slice(criteria.offset) } }; } }, SBC: { isItemInSquad: () => false } },
     sbcApiCall: async (_, fn) => fn(), observableToPromise: async value => value,
     observableReadToPromise: async value => value,
     attachPointsSacrificeCosts: async () => ({ model: 'rating', priced: 0, total: 0 }),
@@ -93,12 +93,41 @@ test('points candidate search uses challenge eligibility for club and storage an
   globals.searchPointsCandidates = load('searchPointsCandidates', globals);
   const gather = load('gatherPointsCandidates', globals);
   const result = await gather(controller, {});
-  assert.deepEqual(requests.map(req => [req.sbcChallengeId, req.pileSearchType, req.offset]), [[27, 10, 0], [27, 7, 0]]);
+  // A short page is not trusted as the end; each source stops on an empty page.
+  assert.deepEqual(requests.map(req => [req.sbcChallengeId, req.pileSearchType, req.offset]),
+    [[27, 10, 0], [27, 10, 3], [27, 7, 0], [27, 7, 3]]);
   assert.ok(requests.every(req => req.count === 61 && req.sort === 1 && req.untradeables === 0));
   assert.equal(result.players.length, 1);
   assert.equal(result.players[0].id, 3);
   globals.services.Club.search = () => ({ success: false, status: 521 });
   await assert.rejects(gather(controller, {}), /521/);
+});
+test('points candidate search keeps the 2,000 scan cap strict and reports truncation', async () => {
+  const requests = [];
+  const globals = {
+    log() {},
+    getActiveSquadPlayerIds: async () => [], getUnassignedItems: async () => [], buildDuplicateDefIdSet: () => new Set(),
+    window: { UTSearchCriteriaDTO: class {}, OneClickSBCWorkAreaTab: { CLUB: 0, STORAGE: 1 }, PileSearchType: { CLUB: 7, STORAGE: 10 }, SearchSortOrder: { ASCENDING: 1 }, SearchUntradeables: { DEFAULT: 0 } },
+    // An endless pile: every page is full of new items.
+    services: { Item: { isFavoritePlayersEnabled: () => false }, Club: { search(criteria) {
+      requests.push({ offset: criteria.offset, count: criteria.count });
+      return { success: true, data: { retrievedAll: false, items: Array.from({ length: criteria.count }, (_, i) => ({ id: criteria.offset + i + 1, sbsScore: 1 })) } };
+    } }, SBC: { isItemInSquad: () => false } },
+    sbcApiCall: async (_, fn) => fn(), observableReadToPromise: async value => value,
+    attachPointsSacrificeCosts: async () => ({ model: 'rating', priced: 0, total: 0 }),
+    readStorageFill: () => null,
+    toPlainPlayer: (item, { source }) => ({ ...item, isStorage: source === 'storage' }),
+    filterPlayersBySolverPoolSettings: players => ({ filteredPlayers: players }), delayMs: async () => {},
+  };
+  globals.readNumeric = value => (Number.isFinite(Number(value)) ? Number(value) : null);
+  globals.ensurePointsChallengeStarted = async () => ({ ok: true });
+  const search = load('searchPointsCandidates', globals);
+  const result = await search({ challenge: { id: 27 }, selectionLimit: 30, settings: { onlyStorage: true } });
+  assert.equal(requests.reduce((sum, req) => sum + req.count, 0), 2000);
+  assert.ok(requests.slice(0, -1).every(req => req.count === 61));
+  assert.equal(requests.at(-1).count, 2000 - 61 * 32);
+  assert.equal(result.candidates.size, 2000);
+  assert.equal(result.truncated, true);
 });
 test('manual selection changes clear the previous target-reached status', () => {
   const status = { textContent: 'Target reached' };

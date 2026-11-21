@@ -55,7 +55,7 @@ const assert = require('node:assert/strict');
       'parseStatusNumber','readSbcOutcomeMessage','readSbcOutcomeViolations','classifySbcOutcome','MUTATION_UNRESOLVED_AFTER_MS',
       'submissionStates','consumedSubmissionIds','getSubmissionKey','readChallengeProgress','SUBMISSION_GUARD_MESSAGES',
       'refusedSubmissionObservable','normalizeNativeSubmitResult','recordCommittedSubmission','settleSubmissionRecord',
-      'reconcileSubmissionRecord','readNativeSubmissionIds','pendingSquadSaves','hookedSbcServices','saveFence','isSparsePointsAcknowledgement','enterNativeSubmission'].map(extract).join('\n');
+      'reconcileSubmissionRecord','readNativeSubmissionIds','pendingSquadSaves','hookedSbcServices','saveFence','isSparsePointsAcknowledgement','pendingSubmissionContextChecks','gateSubmissionSave','enterNativeSubmission'].map(extract).join('\n');
     await page.evaluate(`(() => {
       let priceActionPersona=null,priceActionKey=null,priceActionEpoch=0,priceActionSession=null,currentChallenge=null;
       const PURCHASE_BRIDGE_REQUEST='EA_DATA_PURCHASE_RECEIPT_REQUEST', SOLVER_BRIDGE_SOURCE='ea-data-bridge';

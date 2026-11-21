@@ -437,7 +437,7 @@ test('native submission observation preserves the EA observable and completes on
   const c=load(['getConceptPurchaseOwnerId','readSbcOutcomeMessage','readSbcOutcomeViolations','classifySbcOutcome',
     'submissionStates','consumedSubmissionIds','getSubmissionKey','readChallengeProgress','SUBMISSION_GUARD_MESSAGES',
     'refusedSubmissionObservable','normalizeNativeSubmitResult','recordCommittedSubmission','settleSubmissionRecord',
-    'readNativeSubmissionIds','pendingSquadSaves','hookedSbcServices','saveFence','isSparsePointsAcknowledgement','enterNativeSubmission','hookConceptPurchaseSubmission'],{
+    'readNativeSubmissionIds','pendingSquadSaves','hookedSbcServices','saveFence','isSparsePointsAcknowledgement','pendingSubmissionContextChecks','gateSubmissionSave','enterNativeSubmission','hookConceptPurchaseSubmission'],{
     readNumeric:value=>(value==null||!Number.isFinite(Number(value))?null:Number(value)),
     parseStatusNumber:value=>(Number.isFinite(Number(value))?Number(value):null),
     markInventoryUncertain(){},evictConfirmedEaItems(){},INVENTORY_SOURCES:[],MUTATION_UNRESOLVED_AFTER_MS:30000,
@@ -511,6 +511,7 @@ function submitGateGlobals(overrides = {}) {
     SBC_AUTOMATION_MIN_GAP_MS: 0, SBC_AUTOMATION_SUBMIT_MIN_GAP_MS: 0, log() {},
     getPriceActionContext: () => ({ key: 'account:persona:console' }),
     isPriceActionContextCurrent: () => true,
+    readWriteContextRefusal: () => null, pendingSubmissionContextChecks: new WeakMap(),
     callPurchaseReceiptBridge: async () => {}, getConceptPurchaseOwnerId: () => null,
     forgetRecentConceptPurchaseItems() {},
     markPendingCompletionAutoFetch() {}, clearPlayersSnapshotCache() {},
@@ -585,7 +586,7 @@ function reconcile(players, entries, verdict = { valid: true, submitReady: true 
   const validations = [];
   const context = load(['readNumeric', 'isPreviewConceptPlayer', 'getSolutionConceptCount',
     'getPlayerFromLookup', 'getSolverPlanConceptDefinitionId', 'getOwnedPlayerDefinitionId',
-    'buildOwnedPlayerBucketsByDefinition', 'replaceConceptOccurrenceInEntry',
+    'buildOwnedPlayerBucketsByDefinition', 'rewriteSlotSolutionId', 'replaceConceptOccurrenceInEntry',
     'isConceptBuyerRowResolvedInEntry', 'recomputeConceptStateForEntries',
     'getEntryValidationContext', 'revalidateReconciledEntries',
     'setConceptBuyerRowStatus', 'reconcileConceptBuyerSolverPlanRows'], {
@@ -699,7 +700,7 @@ test('failed EA pile moves stop squad apply instead of reporting moved items', a
   const context = load(['moveItemsToClub'], {
     resolveItemPileEnum: () => ({ CLUB: 7, STORAGE: 10 }),
     services: { Item: { move: () => ({ success: false, error: 461 }) } },
-    observableToPromise: async value => value, delay: async () => {},
+    observableToPromise: async value => value, delay: async () => {}, readWriteContextRefusal: () => null,
     markInventoryUncertain() {}, classifySbcOutcome: () => 'rejected', readSbcOutcomeMessage: () => '',
   });
   await assert.rejects(context.moveItemsToClub([{ id: 1001, pile: 10 }]), /461/);
@@ -711,7 +712,7 @@ test('successful pile moves leave club items untouched and move eligible piles o
     resolveItemPileEnum: () => ({ CLUB: 7, STORAGE: 10, UNASSIGNED: 8 }),
     services: { Item: { move: (items, pile) => { calls.push({ items, pile });
       return { success: true, data: { itemIds: items.map(item => item.id) } }; } } },
-    observableToPromise: async value => value, delay: async () => {},
+    observableToPromise: async value => value, delay: async () => {}, readWriteContextRefusal: () => null,
   });
   assert.equal(await context.moveItemsToClub([{ id: 1, pile: 7 }]), 0);
   assert.equal(await context.moveItemsToClub([{ id: 2, pile: 10 }, { id: 3, pile: 8 },

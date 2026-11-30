@@ -12,23 +12,23 @@ const marketKey = platform => {
 
 export const decodeFutggPrices = (index, blob, platform = 'console') => {
   marketKey(platform);
-  if (index?.v !== 2 || blob?.v !== 2) throw new Error('Unsupported FUT.GG price blob version');
+  if (index?.v !== 2 || blob?.v !== 2) throw new Error('Unsupported price blob version');
   if (!Array.isArray(index.d) || !Array.isArray(blob.p) || !Array.isArray(blob.s) ||
       blob.p.length !== blob.s.length || blob.p.length !== index.d.length + 1 ||
-      blob.p.length > PRICE_POLICY.maxRows) throw new Error('FUT.GG price blob/index length mismatch');
+      blob.p.length > PRICE_POLICY.maxRows) throw new Error('Price blob/index length mismatch');
   let id = index.id0;
-  if (!positiveId(id)) throw new Error('Invalid FUT.GG price index');
+  if (!positiveId(id)) throw new Error('Invalid price index');
   const rows = new Map();
   for (let offset = 0; offset < blob.p.length; offset++) {
     if (offset) {
       const delta = index.d[offset - 1];
-      if (!positiveId(delta) || !positiveId(id + delta)) throw new Error('Invalid FUT.GG price index delta');
+      if (!positiveId(delta) || !positiveId(id + delta)) throw new Error('Invalid price index delta');
       id += delta;
     }
     const status = blob.s[offset], amount = blob.p[offset];
     if (!Number.isSafeInteger(status) || status < 0 ||
         (amount !== null && (!Number.isSafeInteger(amount) || amount < 0)))
-      throw new Error('Invalid FUT.GG price value');
+      throw new Error('Invalid price value');
     const price = amount > 0 ? amount : null;
     const rewardKind = status === 1 ? 'sbc' : status === 2 ? 'objective' :
       index.spp?.[id] != null || index.sps?.[id] != null ? 'season-pass' :
@@ -48,7 +48,7 @@ export const decodeFutggPrices = (index, blob, platform = 'console') => {
 const blobUrl = (metadata, key) => {
   if (!Number.isSafeInteger(metadata?._version) || metadata._version < 1 ||
       !/^[a-zA-Z0-9_-]{1,128}$/.test(metadata?.[key] || ''))
-    throw new Error(`Missing FUT.GG CDN manifest entry: ${key}`);
+    throw new Error(`Missing price CDN manifest entry: ${key}`);
   return `${ROOT}/${key}.v${metadata._version}.${metadata[key]}.json`;
 };
 const generationOf = (metadata, platform) =>
@@ -129,7 +129,7 @@ export const createFutggPriceClient = ({
       const response = await fetcher(url, { credentials: 'omit', cache: immutable ? 'default' : 'no-cache',
         headers: { accept: 'application/json' }, signal });
       if (!response.ok) {
-        const error = Object.assign(new Error(`FUT.GG CDN request failed (${response.status})`), { status: response.status });
+        const error = Object.assign(new Error(`Price CDN request failed (${response.status})`), { status: response.status });
         const raw = response.headers?.get?.('retry-after');
         const seconds = raw != null && /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - now();
         const wait = response.status === 429 ? Math.max(1000, Number.isFinite(seconds) ? seconds : 60_000) :
@@ -141,7 +141,7 @@ export const createFutggPriceClient = ({
       let data;
       if (typeof response.text === 'function') {
         const text = await response.text();
-        if (text.length > 4_000_000) throw new Error('FUT.GG response is too large');
+        if (text.length > 4_000_000) throw new Error('Price response is too large');
         data = JSON.parse(text);
       } else data = await response.json();
       endpointHealth.delete(url);

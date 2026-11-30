@@ -48,17 +48,20 @@ test('buy-instead margin defaults to 5000 coins and clamps saved values', () => 
   assert.equal(context.normalizeSolverSettingsInput({ conceptSwapMinSaving: -5 }).conceptSwapMinSaving, 0);
 });
 
-test('protecting valuable cards is off by default and survives a save', () => {
+test('protecting valuable cards is on by default, keeps a saved off, and is a scoped toggle', () => {
   const resolve = global => context.resolveSolverSettingsFromPreferences({ global: { solver: global } });
-  assert.equal(resolve({}).preserveValuableCards, false);
-  assert.equal(resolve({ preserveValuableCards: true }).preserveValuableCards, true);
-  const normalized = context.normalizePreferences({ global: { solver: { preserveValuableCards: true } } });
-  assert.equal(normalized.global.solver.preserveValuableCards, true);
-  assert.equal(context.normalizeSolverSettingsInput({ preserveValuableCards: 'yes' }).preserveValuableCards, false);
+  assert.equal(resolve({}).preserveValuableCards, true);
+  assert.equal(resolve({ preserveValuableCards: false }).preserveValuableCards, false);
+  const normalized = context.normalizePreferences({ global: { solver: { preserveValuableCards: false } } });
+  assert.equal(normalized.global.solver.preserveValuableCards, false);
+  assert.equal(context.normalizePreferences({ global: { solver: {} } }).global.solver.preserveValuableCards, true);
+  assert.equal(context.normalizeSolverSettingsInput({ preserveValuableCards: 'yes' }).preserveValuableCards, true);
+  const field = context.SOLVER_TOGGLE_FIELDS.find(f => f.key === 'preserveValuableCards');
+  assert.deepEqual([...field.scopes].sort(), ['challenge', 'global', 'multi', 'set']);
 });
 
-test('all seven toggles honor global, challenge and session settings, including explicit false', () => {
-  assert.equal(context.SOLVER_TOGGLE_FIELDS.length, 7);
+test('all eight toggles honor global, challenge and session settings, including explicit false', () => {
+  assert.equal(context.SOLVER_TOGGLE_FIELDS.length, 8);
   for (const field of context.SOLVER_TOGGLE_FIELDS) {
     const prefs = { global: { solver: { [field.key]: true } }, perChallenge: { 27: { solver: { [field.key]: false } } } };
     const resolve = options => context.resolveSolverSettingsFromPreferences(prefs, options);

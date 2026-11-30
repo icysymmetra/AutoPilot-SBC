@@ -1,4 +1,4 @@
-// Shared FUT.GG player-search cache: identical searches reuse one response,
+// Shared player-search cache: identical searches reuse one response,
 // concurrent ones share a request, incomplete responses are never kept, and
 // callers cannot mutate the cached copy.
 const { test } = require('node:test');

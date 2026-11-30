@@ -57,7 +57,7 @@ the Web App at runtime, so it tracks FC27 asset URLs instead of hardcoding them.
 
 ### Player prices
 
-Prices come directly from FUT.GG through the extension, with no AutopilotSBC server.
+Prices are fetched directly by the extension, with no AutopilotSBC server.
 The extension shares console or PC price snapshots across requests, keeps the last
 validated snapshot locally, and rechecks the feed during visible preview use.
 Labels show feed publication age, not the time each player's market was checked.
@@ -148,7 +148,7 @@ transactions require separate acceptance testing before a production release.
 
 Global defaults live in the **Autopilot** tab in the Web App sidebar. Its Player pool, Card types, and Exclusions pages control the rating range, all seven solver options, base card qualities, and excluded players, leagues and nations.
 
-Changes stay in a draft until **Save Global**. **Discard changes** reloads the saved values. **Reset** restores defaults in the draft, then Save Global applies them. The version chip opens Changelog; Source code and Support live in the project footer.
+Changes stay in a draft until **Save Global**. **Discard changes** reloads the saved values. **Reset** restores defaults in the draft, then Save Global applies them. The version chip opens Changelog, and the Discord button beside it opens the official AutopilotSBC server for help, updates and feedback. Source code and Support live in the project footer.
 
 Challenge, multi, set and sequence settings keep their current entry points and override these global defaults. Solve Squad and Solve Points remain on their challenge screens.
 
@@ -170,7 +170,7 @@ If you want to poke around in the code, these are the main places to start:
   extension metadata, permissions, and injected assets
 - [background.js](background.js)  
   background service worker: runs the solver directly (squad, points and
-  final squad validation) and owns FUT.GG price snapshots and purchase receipts
+  final squad validation) and owns price snapshots and purchase receipts
 - [content-script.js](content-script.js)  
   bootstraps the extension into the Web App
 - [page/ea-data-bridge.js](page/ea-data-bridge.js)  
@@ -211,6 +211,8 @@ If you open an issue or PR, it helps a lot if you include:
 Small, focused pull requests are easier to review and safer to merge than large mixed ones.
 
 If you are not sure whether something fits the direction of the project, open the issue anyway. I would rather have people throw ideas out there than hold back because they assume it is out of scope.
+
+For help, updates and feedback, join the [AutopilotSBC Discord](https://discord.gg/mSxRcTqxqk).
 
 If you have been enjoying my work and would like to support what I do, you can find me over on [Ko-fi](https://ko-fi.com/P5P5YOUU7).
 

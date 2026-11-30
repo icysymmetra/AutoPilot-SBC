@@ -162,3 +162,69 @@ test('a cheaper plan that is declined cannot prove the returned heuristic squad 
   assert.equal(r.stats.exactPlanner.optimality, undefined);
   assert.equal(r.stats.searchOutcome.proofScope, null);
 });
+
+// Live report (TOTW 81 upgrade): with "Protect valuable cards" off, owned cards
+// cost nothing, so only the tie-break separates squads that buy the same TOTW.
+// A rating-sum tie-break chose owned 88/88/86/85/85 plus 61-rated fodder over
+// nine owned 79-81s. Card value rises steeply with rating, so equal-coin squads
+// must keep the valuable cards, as the protected valuation would.
+test('equal-coin squads keep valuable owned cards instead of pairing them with fodder', () => {
+  let id = 0;
+  const owned = (rating, extra = {}) => card(++id, { concept: false, rating, ...extra });
+  const club = [
+    owned(88), owned(88, { isTradeable: true, tradable: true, isUntradeable: false }), owned(86), owned(85), owned(85),
+    ...[81, 81, 81, 81, 81, 81, 80, 80, 80, 79, 79, 74].map(r => owned(r)),
+    ...[64, 62, 61, 61, 61].map(r => owned(r, { isTradeable: true, tradable: true, isUntradeable: false })),
+  ];
+  const concepts = [
+    card(++id, { rating: 84, rarityId: 3, isTotw: true, isSpecial: true, groups: [43], solverMarketCost: 16750 }),
+    card(++id, { rating: 86, rarityId: 3, isTotw: true, isSpecial: true, groups: [43], solverMarketCost: 21000 }),
+    ...[64, 63, 62, 75, 76].map(r => card(++id, { rating: r, solverMarketCost: 200 })),
+  ];
+  const requirementsNormalized = [rule('player_rarity', 'min', 1, [3]), rule('team_rating', 'min', -1, [81]), sizeRule(11)];
+  for (const protect of [false, true]) {
+    const players = [...club.map(p => ({ ...p, solverOwnedValue: protect ? Math.round(p.rating >= 85 ? 5000 : 300) : 0 })), ...concepts];
+    const result = solveSquad(buildSolverContext({ players, requirementsNormalized, requiredPlayers: 11,
+      filters: { allowConceptPlayers: true, useTotwPlayers: true, excludeSpecial: true, preserveValuableCards: protect },
+      optimize: { restartTimeBudgetMs: 6000 } }));
+    const byId = new Map(players.map(p => [String(p.id), p]));
+    const squad = result.solutions[0].filter(x => x != null).map(x => byId.get(String(x)));
+    assert.equal(result.solved, true);
+    assert.equal(result.stats.costBreakdown.rawSpend, 16750, 'Only the cheapest TOTW is bought');
+    assert.deepEqual(squad.filter(p => !p.concept && p.rating >= 85).map(p => p.rating), [],
+      `protect ${protect}: no owned 85+ card is spent when 79-81s reach the same rating`);
+  }
+});
+
+test('owned tie-break mirrors the page reference values and stays below one coin per squad', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { OWNED_REFERENCE_FLOORS, OWNED_TIE_BREAK_SCALE, ownedReferenceValue } = await import('../solver/cost-policy.js');
+  const page = readFileSync(new URL('../page/ea-data-bridge.js', import.meta.url), 'utf8');
+  const literal = page.match(/const POINTS_REFERENCE_FLOORS = Object\.freeze\((\{[^}]+\})\)/)[1];
+  assert.deepEqual({ ...OWNED_REFERENCE_FLOORS }, Function(`return (${literal})`)());
+  assert.ok(ownedReferenceValue({ rating: 88 }) > 9 * ownedReferenceValue({ rating: 81 }));
+  assert.ok(ownedReferenceValue({ rating: 99, isSpecial: true }) * 11 * OWNED_TIE_BREAK_SCALE < 1);
+});
+
+// A seeded solve plans over the whole R2 window, then rebuilds from only the
+// EA-checked chosen cards. Its rating proof transfers only to the same squad cost.
+test('a seeded rebuild keeps the provisional rating proof only at the proven cost', () => {
+  const window = Array.from({ length: 40 }, (_, i) => card(i + 1, { rating: 85, solverMarketCost: i < 24 ? 5000 : 200 + (i - 24) * 10 }));
+  const requirementsNormalized = [sizeRule(11), rule('team_rating', 'min', 85)];
+  const provisional = solveSquad(buildSolverContext({ players: window.slice(0, 24), exactPlannerConceptPool: window,
+    requirementsNormalized, filters: { allowConceptPlayers: true } }));
+  const scope = provisional.stats.searchOutcome.proofScope;
+  assert.ok(scope); assert.equal(provisional.stats.costBreakdown.rawSpend, 11 * 200 + 550);
+  const chosen = window.filter(p => provisional.solutions[0].includes(p.id));
+  const rebuild = (objective, extra = {}) => solveSquad(buildSolverContext({ players: chosen, requirementsNormalized,
+    filters: { allowConceptPlayers: true }, solverCoverage: { catalogueTruncated: true, seed: { verified: 11,
+      provisionalProof: { poolSize: scope.poolSize, fingerprint: scope.fingerprint, objective }, ...extra } } }));
+  const proven = rebuild(provisional.stats.costBreakdown.objective);
+  assert.equal(proven.stats.searchOutcome.proofScope.poolSize, 40);
+  assert.equal(proven.stats.searchOutcome.proofScope.facts, 'catalogue_with_verified_selection');
+  assert.match(proven.stats.searchOutcome.message, /lowest estimated cost/);
+  assert.equal(rebuild(provisional.stats.costBreakdown.objective - 50).stats.searchOutcome.proofScope, null, 'A cost change voids the proof');
+  const unproven = solveSquad(buildSolverContext({ players: chosen, requirementsNormalized, filters: { allowConceptPlayers: true },
+    solverCoverage: { seed: { verified: 11, provisionalProof: null } } }));
+  assert.equal(unproven.stats.searchOutcome.proofScope, null, 'A seed without a carried proof claims none');
+});

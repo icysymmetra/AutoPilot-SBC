@@ -721,3 +721,21 @@ test('successful pile moves leave club items untouched and move eligible piles o
   assert.deepEqual(Array.from(calls[0].items, item => item.id), [2, 3, 4]);
   assert.equal(calls[0].pile, 7);
 });
+
+test('concept fallback searches TOTW concepts for a Team of the Week rarity rule', () => {
+  const c = load(['getConceptSpecialKindsForFailingRule', 'hasUnsatisfiedConceptSpecialNeed',
+    'getConceptSpecialRequirementKinds']);
+  // As captured live on "10x 82+ Upgrade": EA sends TOTW as PLAYER_RARITY [3],
+  // and the solver's failing-rule summary carries the rule's ids.
+  const scope = (entry) => ({ inputs: { failingTypes: [entry.type], failingRequirements: [entry] } });
+  const totw = { type: 'player_rarity', label: 'Team of the Week: Min. 1 Players', ruleValues: [3] };
+  assert.equal(c.hasUnsatisfiedConceptSpecialNeed(scope(totw)), true);
+  assert.deepEqual(Array.from(c.getConceptSpecialRequirementKinds(scope(totw))), ['totw']);
+  const localized = { ...totw, label: 'Equipo de la semana: mín. 1 jugadores' };
+  assert.deepEqual(Array.from(c.getConceptSpecialRequirementKinds(scope(localized))), ['totw']);
+  const tots = { type: 'player_rarity', label: 'Team of the Season: Min. 1', ruleValues: [11] };
+  assert.deepEqual(Array.from(c.getConceptSpecialRequirementKinds(scope(tots))), ['tots']);
+  const rare = { type: 'player_rarity', label: 'Rare: Min. 1 Players', ruleValues: [1] };
+  assert.equal(c.hasUnsatisfiedConceptSpecialNeed(scope(rare)), false);
+  assert.deepEqual(Array.from(c.getConceptSpecialRequirementKinds(scope(rare))), []);
+});

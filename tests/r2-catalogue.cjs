@@ -273,15 +273,16 @@ test('one selected seed is natively verified without claiming full coverage or a
   assert.equal(r.diagnostics.metadataRequests, 1); assert.equal(r.diagnostics.bulkRequests, 0);
 });
 
-test('native corrections, native filtering and unavailable fresh quotes reject a seed and expand the verified pool', async () => {
+test('a corrected or filtered chosen card is replaced and the squad solved again; only a bad quote expands the pool', async () => {
   for (const rejection of ['facts', 'filter', 'quote']) {
     const f = seedFixture();
     if (rejection === 'facts') f.rows[0].rating = 85;
     if (rejection === 'filter') {
-      const original = f.context.filterPlayersBySolverPoolSettings; let first = true;
+      const original = f.context.filterPlayersBySolverPoolSettings; let calls = 0;
+      // Hints and the (empty) cache pass, then the first EA record of the chosen cards is filtered out.
       f.context.filterPlayersBySolverPoolSettings = (...args) => {
         const result = original(...args);
-        if (first) { first = false; result.filteredPlayers = result.filteredPlayers.slice(1); }
+        if (++calls === 3) result.filteredPlayers = result.filteredPlayers.slice(1);
         return result;
       };
     }
@@ -293,21 +294,86 @@ test('native corrections, native filtering and unavailable fresh quotes reject a
       };
     }
     const r = await f.context.fetchR2ConceptCandidatesForSolve(f.input);
-    assert.equal(r.diagnostics.seed.used, false, rejection);
-    assert.match(r.diagnostics.seed.rejectReason, /native_facts|native_filter|seed_quote/);
-    assert.equal(r.candidates.length, 25); assert.equal(f.calls(), 2, 'Selected metadata is reused by bulk fallback');
+    if (rejection === 'quote') {
+      assert.equal(r.diagnostics.seed.used, false);
+      assert.match(r.diagnostics.seed.rejectReason, /seed_quote/);
+      assert.equal(r.candidates.length, 25); assert.equal(f.calls(), 2, 'Selected metadata is reused by bulk fallback');
+      continue;
+    }
+    assert.equal(r.diagnostics.seed.used, true, rejection); assert.equal(r.diagnostics.seed.rounds, 2, rejection);
+    assert.equal(f.proposals(), 2, rejection); assert.equal(r.candidates.length, 11, rejection);
+    assert.ok(r.candidates.every(p => p.nativeMetadataVerified && p.source === 'r2-native-concept'), rejection);
+    if (rejection === 'facts') {
+      assert.equal(r.diagnostics.seed.corrected, 1); assert.equal(f.calls(), 1, 'The corrected record needs no second lookup');
+      assert.equal(r.candidates.find(p => p.definitionId === 1000).rating, 86, 'EA facts replace R2 facts');
+    } else {
+      assert.equal(r.diagnostics.seed.dropped, 1); assert.equal(f.calls(), 2, 'Only the replacement card is looked up');
+      assert.ok(!r.candidates.some(p => p.definitionId === 1000));
+    }
   }
 });
 
-test('rarity and exact-planner requirements skip provisional hints', async () => {
+test('rarity groups skip provisional hints; a rarity rule and the exact rating planner use them', async () => {
   const f = seedFixture();
   await f.context.fetchR2ConceptCandidatesForSolve({ ...f.input,
     requirementsNormalized: [...f.input.requirementsNormalized, { type: 'player_rarity_group', op: 'min', count: 1, value: [43] }] });
   assert.equal(f.proposals(), 0);
+  const t = seedFixture(); let sent;
+  t.rows[3].providerRarityCode = 3;
+  t.context.callSolveBridge = async input => {
+    sent = input;
+    const ordered = input.players.filter(p => p.rarityId === 3).concat(input.players.filter(p => p.rarityId !== 3));
+    return { solved: true, solutions: [ordered.slice(0, 11).map(p => p.id)] };
+  };
+  const lookup = t.context.services.Item.searchConceptItems;
+  t.context.services.Item.searchConceptItems = criteria => {
+    const response = lookup(criteria);
+    for (const item of response.items) item.rareflag = item.definitionId === 1003 ? 3 : 0;
+    return response;
+  };
+  const totw = await t.context.fetchR2ConceptCandidatesForSolve({ ...t.input, filters: { allowConceptPlayers: true, useTotwPlayers: true },
+    requirementsNormalized: [{ type: 'players_in_squad', op: 'exact', count: 11 }, { type: 'player_rarity', op: 'min', count: 1, value: [3] }] });
+  assert.equal(totw.diagnostics.seed.used, true);
+  assert.ok(sent.players.some(p => p.definitionId === 1003 && p.rarityId === 3 && p.isTotw && p.isSpecial));
+  assert.equal(Number(totw.candidates.find(p => p.definitionId === 1003).rarityId), 3);
   const g = seedFixture(), family = { v: 1, family: 'rating_quota', fingerprint: 'same' };
   g.context.callFutggPlayersBridge = async () => ({ rows: g.rows, solverFamily: family });
-  await g.context.fetchR2ConceptCandidatesForSolve({ ...g.input, expectedFamily: family });
-  assert.equal(g.proposals(), 0);
+  g.context.callSolveBridge = async input => {
+    sent = input;
+    return { solved: true, solutions: [input.players.slice(0, 11).map(p => p.id)],
+      stats: { searchOutcome: { proofScope: { kind: 'restricted_pool', poolSize: 25, fingerprint: 'same' } },
+        costBreakdown: { complete: true, objective: 12650 } } };
+  };
+  const exact = await g.context.fetchR2ConceptCandidatesForSolve({ ...g.input, expectedFamily: family });
+  assert.equal(exact.diagnostics.seed.used, true);
+  assert.equal(sent.exactPlannerConceptPool.length, 25, 'The planner sees the whole window');
+  assert.deepEqual(JSON.parse(JSON.stringify(exact.diagnostics.seed.provisionalProof)), { poolSize: 25, fingerprint: 'same', objective: 12650 });
+  assert.equal(g.calls(), 1, 'Only the eleven chosen cards are looked up');
+});
+
+test('the protect check keeps the owned squad without EA lookups when buying is not cheaper', async () => {
+  const f = seedFixture();
+  f.context.callSolveBridge = async () => ({ solved: true, solutions: [['owned-1']] });
+  const r = await f.context.fetchR2ConceptCandidatesForSolve({ ...f.input, players: [{ id: 'owned-1', rating: 80 }], ownedSolved: true });
+  assert.equal(r.candidates.length, 0); assert.equal(r.diagnostics.seed.ownedKept, true); assert.equal(f.calls(), 0);
+  const g = seedFixture();
+  g.context.callSolveBridge = async () => ({ solved: true, solutions: [['owned-1']] });
+  const fallback = await g.context.fetchR2ConceptCandidatesForSolve({ ...g.input, players: [{ id: 'owned-1', rating: 80 }] });
+  assert.equal(fallback.diagnostics.seed.used, false, 'Without an owned squad a concept-free proposal is not an answer');
+});
+
+test('two versions of one player found by EA identities are solved again', async () => {
+  const f = seedFixture(); let round = 0;
+  f.context.callSolveBridge = async input => {
+    round++;
+    const concepts = input.players.filter(p => p.concept);
+    const ids = round === 1 ? ['owned-1', ...concepts.slice(0, 10).map(p => p.id)] : concepts.slice(1, 12).map(p => p.id);
+    return { solved: true, solutions: [ids] };
+  };
+  const owned = { id: 'owned-1', rating: 80, databaseId: 500 };
+  const r = await f.context.fetchR2ConceptCandidatesForSolve({ ...f.input, players: [owned] });
+  assert.equal(r.diagnostics.seed.identityConflicts, 1); assert.equal(r.diagnostics.seed.used, true);
+  assert.ok(!r.candidates.some(p => p.databaseId === owned.databaseId));
 });
 
 test('seed and bulk hydration share the hard request ceiling and original deadline', async () => {
@@ -315,7 +381,7 @@ test('seed and bulk hydration share the hard request ceiling and original deadli
   f.context.observeConceptMarketRequest = async () => ({ data: { items: [] } });
   const budget = { requests: 61, deadlineAt: Date.now() + 18000 };
   const r = await f.context.fetchR2ConceptCandidatesForSolve({ ...f.input, nativeBudget: budget });
-  assert.equal(r.diagnostics.seed.requests, 2); assert.equal(r.diagnostics.bulkRequests, 1);
+  assert.equal(r.diagnostics.seed.requests, 3); assert.equal(r.diagnostics.bulkRequests, 0);
   assert.equal(budget.requests, 64); assert.equal(r.candidates.length, 0);
   const requests = f.calls();
   await f.context.fetchR2ConceptCandidatesForSolve({ ...f.input, skipSeed: true, nativeBudget: budget });
@@ -526,4 +592,28 @@ test('catalogue extras never displace window IDs and payload bounds trim only ex
   const bytes = new TextEncoder().encode(JSON.stringify(bounded)).byteLength;
   assert.ok(bytes <= 4096); assert.equal(bounded.diagnostics.responseBytes, bytes);
   assert.throws(() => boundCatalogueResponse({ rows: [{ name: 'x'.repeat(5000) }] }, 4096), /priority window/);
+});
+
+test('catalogue working set keeps Team of the Week cards for a TOTW rarity rule', async () => {
+  const { selectFutggCatalogue } = await api('futgg-catalogue');
+  // Live shape: thousands of cheap base cards, TOTW (provider r 3) from 17k coins.
+  const rows = [
+    ...Array.from({ length: 600 }, (_, i) => ({ definitionId: i + 1, rating: 64 + (i % 22), providerRarityCode: 0,
+      preferredPositionId: i % 28, leagueId: 1, nationId: 1, teamId: 1, solverMarketCost: 200 + i })),
+    ...Array.from({ length: 20 }, (_, i) => ({ definitionId: 5000 + i, rating: 80 + (i % 7), providerRarityCode: 3,
+      preferredPositionId: i % 28, leagueId: 1, nationId: 1, teamId: 1, solverMarketCost: 17000 + i })),
+    { definitionId: 9000, rating: 84, providerRarityCode: 11, preferredPositionId: 25, leagueId: 1, nationId: 1,
+      teamId: 1, solverMarketCost: 18000 },
+  ];
+  const rules = [{ type: 'player_rarity', op: 'min', count: 1, value: [3] }, { type: 'team_rating', op: 'min', value: [81] }];
+  const base = selectFutggCatalogue(rows, { requirementsNormalized: [rules[1]], filters: { ratingMax: 86 } });
+  assert.ok(!base.rows.some(p => p.providerRarityCode === 3), 'Without the rule, no special is kept');
+  const totw = selectFutggCatalogue(rows, { requirementsNormalized: rules, filters: { ratingMax: 86 } });
+  assert.equal(totw.rows.filter(p => p.providerRarityCode === 3).length, 11);
+  assert.ok(!totw.rows.some(p => p.providerRarityCode === 11), 'A TOTW rule keeps no TOTS cards');
+  assert.ok(totw.rows.every(p => p.rating <= 86));
+  const group = selectFutggCatalogue(rows, { requirementsNormalized: [{ type: 'player_rarity_group', op: 'min', count: 1, value: [44] }] });
+  assert.ok(group.rows.some(p => p.providerRarityCode === 11) && group.rows.some(p => p.providerRarityCode === 3));
+  const rare = selectFutggCatalogue(rows, { requirementsNormalized: [{ type: 'player_rarity', op: 'min', count: 1, value: [1] }] });
+  assert.ok(!rare.rows.some(p => p.providerRarityCode > 0), 'A rare rule keeps no specials');
 });

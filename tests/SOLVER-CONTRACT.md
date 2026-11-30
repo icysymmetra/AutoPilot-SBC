@@ -75,9 +75,9 @@ An entirely owned valid squad remains the default preference. Mandatory/locked p
 
 ## Fixture integrity and portability
 
-`tests/fixtures/solver-contract/` contains a roughly 1.9 MB frozen capture and compact cases promoted from the audit. Tests do not read `artifacts/`, except to write new reports. They do not need the old local audit, live FUT.GG availability, an EA account, a browser or new downloads.
+`tests/fixtures/solver-contract/` contains a roughly 1.9 MB frozen capture and compact cases promoted from the audit. Tests do not read `artifacts/`, except to write new reports. They do not need the old local audit, live catalogue availability, an EA account, a browser or new downloads.
 
-`provenance.json` records origin URLs, dates and SHA-256 hashes. The R2 snapshot is from November 2026. The archived native rarity method is from public EA build 11414 captured 6 November. Public FUT.GG metadata agreement is not proof of an actual player's native rareflag. Provider categories remain distinct from native eligibility.
+`provenance.json` records origin URLs, dates and SHA-256 hashes. The R2 snapshot is from November 2026. The archived native rarity method is from public EA build 11414 captured 6 November. Public catalogue metadata agreement is not proof of an actual player's native rareflag. Provider categories remain distinct from native eligibility.
 
 `solver-contract-fixtures.cjs` was the one-time promotion helper. It refuses to overwrite existing fixtures. Do not refresh fixtures just to make failures disappear. New real captures should become explicitly versioned fixtures with independently justified expectations. Baseline source hashes are documentary; tests intentionally do not require production source to stay at the audited revision.
 

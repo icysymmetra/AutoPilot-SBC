@@ -1,12 +1,12 @@
-// Compact FUT.GG fields are discovery hints. In particular r is a provider
+// Compact catalogue fields are discovery hints. In particular r is a provider
 // category, not an EA rareflag, and pos contains no alternative positions.
 export const decodeFutggCatalogue = (index, pool) => {
   const columns = ['o', 'r', 'pos', 'nat', 'lg', 'cl'];
-  if (index?.v !== 2 || pool?.v !== 1) throw new Error('Unsupported FUT.GG catalogue version');
+  if (index?.v !== 2 || pool?.v !== 1) throw new Error('Unsupported catalogue version');
   if (!Number.isSafeInteger(pool.n) || pool.n < 1 || pool.n > 100000 ||
     !Array.isArray(index.d) || index.d.length + 1 !== pool.n ||
     columns.some(key => !Array.isArray(pool[key]) || pool[key].length !== pool.n))
-    throw new Error('FUT.GG catalogue/index length mismatch');
+    throw new Error('Catalogue/index length mismatch');
   let id = index.id0;
   const rows = [];
   for (let i = 0; i < pool.n; i += 1) {
@@ -16,12 +16,12 @@ export const decodeFutggCatalogue = (index, pool) => {
       id += delta;
     }
     if (!Number.isSafeInteger(id) || id <= 0 || columns.some(key => !Number.isSafeInteger(pool[key][i]) || pool[key][i] < 0) ||
-      pool.o[i] < 1 || pool.o[i] > 99) throw new Error('Invalid FUT.GG catalogue row');
+      pool.o[i] < 1 || pool.o[i] > 99) throw new Error('Invalid catalogue row');
     rows.push({ definitionId: id, rating: pool.o[i], providerRarityCode: pool.r[i],
       preferredPositionId: pool.pos[i], nationId: pool.nat[i], leagueId: pool.lg[i], teamId: pool.cl[i],
       needsNativeMetadata: true });
   }
-  if (rows[0].definitionId !== pool.id0 || id !== pool.idn) throw new Error('FUT.GG catalogue identity mismatch');
+  if (rows[0].definitionId !== pool.id0 || id !== pool.idn) throw new Error('Catalogue identity mismatch');
   return rows;
 };
 
@@ -101,6 +101,17 @@ export const selectFutggCatalogue = (rows, { requirementsNormalized = [], squadS
     return null;
   };
   for (const quota of quotas) reserve(quota.test, quota.count + 2);
+  // Special rarity rules ("Team of the Week: Min. 1"). Special cards never sort
+  // among the cheapest, so without this the working set holds none. The catalogue's r
+  // equals EA's rarity for TOTW (3) and TOTS (11); it only proposes IDs, and
+  // native metadata still decides each card's real rarity before solving.
+  for (const rule of rules) {
+    if (rule.op === 'max' || !['player_rarity', 'player_rarity_group'].includes(rule.type)) continue;
+    const ids = values(rule), codes = new Set();
+    if (rule.type === 'player_rarity') for (const id of ids) { if (id === 3 || id === 11) codes.add(id); }
+    else { if (ids.includes(43) || ids.includes(44)) codes.add(3); if (ids.includes(44)) codes.add(11); }
+    for (const code of codes) reserve(p => p.providerRarityCode === code, 11);
+  }
   // A quota covering most of the squad ("Silver: Min. 10" of 11) decides the
   // working set: structures, positions and the cheap fill come from that tier,
   // since at most n - count cards may come from anywhere else. Otherwise the

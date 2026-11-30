@@ -2,6 +2,23 @@
   "version": 1,
   "releases": [
     {
+      "version": "1.13.0",
+      "date": "2026-11-30",
+      "headline": "Faster solving and smarter squads",
+      "summary": "Much faster concept solving, squads that protect your best cards, and quicker, safer applies and submits.",
+      "details": [
+        "Concept solves are much faster.",
+        "Team of the Week and other special-card requirements can now be filled with concept players.",
+        "Protect valuable cards is now on by default, so fodder is used before your higher-rated and special cards. Turn it off in the Autopilot tab to always spend the fewest coins.",
+        "Smarter planning for rating and quota challenges finds cheaper squads.",
+        "Squads load, apply and submit faster, and submits work safely alongside the Web App's own Submit button and other extensions.",
+        "Your club is remembered between solves and refreshed automatically when it changes.",
+        "More accurate handling of SBC requirements and Points challenges.",
+        "New Discord button in the Autopilot tab.",
+        "Also includes 1.12.4 to 1.12.6: live player prices, concept price checks and a faster concept buyer."
+      ]
+    },
+    {
       "version": "1.12.6",
       "date": "2026-11-06",
       "headline": "Faster buying and better lost-bid recovery",
@@ -32,7 +49,7 @@
       "headline": "Reliable player price snapshots",
       "summary": "Keeps prices on the client with persistent console and PC snapshots, explicit feed age and resilient refreshes.",
       "details": [
-        "Price requests share validated FUT.GG snapshots and restore the last good data after the extension worker restarts. Failed refreshes retain reference prices and show their age.",
+        "Price requests share validated price snapshots and restore the last good data after the extension worker restarts. Failed refreshes retain reference prices and show their age.",
         "Catalog discovery and owned-card solving remain available during price outages. Concept costs use explicit eligible estimates, and incomplete values remain labelled as partial.",
         "Console and PC quotes stay separate. Late responses cannot overwrite a replacement persona's buying session or newer limit edits.",
         "Generated buying limits are revalidated before purchase attempts. Use latest feed regenerates defaults; Keep these limits adopts them as explicit user caps. Manual limits survive price refreshes."

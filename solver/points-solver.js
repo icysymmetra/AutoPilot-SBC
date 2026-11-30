@@ -3,7 +3,7 @@
 const finite = value => value != null && Number.isFinite(Number(value)) ? Number(value) : null;
 
 // Fallback only: the page normally supplies a coin value per card. This keeps
-// the market's shape when it does not: cheapest FUT.GG console prices by rating
+// the market's shape when it does not: cheapest console market prices by rating
 // (2026-11-06), with cards stuck at the market minimum (golds 81 and below,
 // bronze, silver) treated as half-value surplus. Specials, TOTW/TOTS and
 // evolutions keep a preservation multiple so base cards are spent first.

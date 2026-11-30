@@ -9759,6 +9759,11 @@ const summarizeScopeFailingRequirement = (entry) => ({
   label: entry?.label ?? entry?.raw?.label ?? null,
   required: entry?.required ?? entry?.target ?? entry?.count ?? null,
   actual: entry?.actual ?? entry?.current ?? entry?.value ?? null,
+  // The rule's own ids (rarity 3 is TOTW), so concept search can tell a
+  // TOTW requirement from a plain rare one without reading the label.
+  ruleValues: extractValues(entry?.value ?? entry?.values)
+    .map(toNumber)
+    .filter((value) => value != null),
 });
 
 const buildScopeWeakSlots = (squad, slots, chemistry, squadSize) => {
@@ -13685,6 +13690,17 @@ const applyExactConceptPlan = (context, result, seedPlan = null) => {
     optimality: (!spec && pool.length > 22) || plan.timedOut ? "bounded_search" : "proven_within_priced_input_pool" });
 };
 
+// A seeded solve picks from R2 catalogue facts and EA-checks only the chosen
+// cards. Its rating/quota proof covers the whole catalogue window and holds for
+// the rebuilt squad when that squad costs exactly what the proof found.
+const seedProofScope = (provisional, family, squad) => {
+  const objective = planCostBreakdown(squad).objective;
+  return provisional && family.family === 'rating_quota' && provisional.fingerprint === family.fingerprint &&
+    objective != null && Math.abs(objective - provisional.objective) < 1
+    ? { kind: 'restricted_pool', poolSize: provisional.poolSize, family: family.family, fingerprint: family.fingerprint,
+      facts: 'catalogue_with_verified_selection' } : null;
+};
+
 export const solveSquad = (context) => {
   const startedAt = Date.now();
   let incumbentAudit = null;
@@ -13707,7 +13723,8 @@ export const solveSquad = (context) => {
       totalSolveMs: Date.now() - startedAt,
       costBreakdown: valid ? planCostBreakdown(squad) : { ...planCostBreakdown([]), complete: false, objective: null },
       searchOutcome: { valid, termination,
-        proofScope: valid && !bounded.solverCoverage?.seed && proof?.used === true && proof?.optimality === 'proven_within_priced_input_pool'
+        proofScope: !valid ? null : bounded.solverCoverage?.seed ? seedProofScope(bounded.solverCoverage.seed.provisionalProof, family, squad)
+          : proof?.used === true && proof?.optimality === 'proven_within_priced_input_pool'
           ? { kind: 'restricted_pool', poolSize: proof.plannerPlayerCount ?? all.length, family: family.family, fingerprint: family.fingerprint } : null,
         coverage: { catalogueTruncated: true, verifiedFraction: null,
           quoteEligible: all.filter(p => isConceptPlayer(p) && exactPlanCost(p) != null).length,

@@ -727,7 +727,7 @@ const handleFutggPlayersBridgeRequest = async (data) => {
         if (runtimeError) {
           postFutggPlayersResponse(requestId, false, null, {
             code: "FUTGG_PLAYERS_BRIDGE_FAILED",
-            message: runtimeError.message || "FUT.GG players bridge failed",
+            message: runtimeError.message || "Player catalogue bridge failed",
           });
           return;
         }
@@ -737,14 +737,14 @@ const handleFutggPlayersBridgeRequest = async (data) => {
         }
         postFutggPlayersResponse(requestId, false, null, response?.error ?? {
           code: "FUTGG_PLAYERS_BRIDGE_FAILED",
-          message: "FUT.GG players bridge failed",
+          message: "Player catalogue bridge failed",
         });
       },
     );
   } catch (error) {
     postFutggPlayersResponse(requestId, false, null, {
       code: "FUTGG_PLAYERS_BRIDGE_FAILED",
-      message: error?.message || "FUT.GG players bridge failed",
+      message: error?.message || "Player catalogue bridge failed",
     });
   }
 };

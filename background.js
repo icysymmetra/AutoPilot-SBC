@@ -313,7 +313,7 @@ const fetchFutPlayersPage = async ({
     clearTimeout(timeoutId);
   }
   if (!response.ok)
-    throw new Error(`FUT.GG players request failed (${response.status})`);
+    throw new Error(`Player catalogue request failed (${response.status})`);
   const json = await response.json();
   const rows = (Array.isArray(json?.data) ? json.data : []).filter(row => String(row?.game) === "27");
   // Catalog discovery must remain available when the independent quote feed fails.
@@ -343,7 +343,7 @@ const handleFutPlayersRequest = (message, sendResponse) => {
   }
   const requestId = message?.payload?.requestId ?? null;
   const params = normalizeFutPlayersRequest(message?.payload ?? {});
-  console.log("[EA Data] FUT.GG players request received", {
+  console.log("[EA Data] Player catalogue request received", {
     requestId,
     pages: params.pages,
     rarityIds: params.rarityIds,
@@ -371,7 +371,7 @@ const handleFutPlayersRequest = (message, sendResponse) => {
             });
             const pageRows = Array.isArray(json?.data) ? json.data : [];
             rows.push(...pageRows);
-            console.log("[EA Data] FUT.GG players page", {
+            console.log("[EA Data] Player catalogue page", {
               requestId,
               rarityId,
               page,
@@ -408,7 +408,7 @@ const handleFutPlayersRequest = (message, sendResponse) => {
         ok: false,
         error: {
           code: "FUTGG_PLAYERS_REQUEST_FAILED",
-          message: error?.message || "FUT.GG players request failed",
+          message: error?.message || "Player catalogue request failed",
         },
       });
     });

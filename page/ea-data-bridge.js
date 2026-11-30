@@ -1766,9 +1766,9 @@
       }
     });
 
-  // One cache for every FUT.GG player search. An identical search within the
+  // One cache for every player catalogue search. An identical search within the
   // window (same platform, rarities, pages, price floor, sort and filters)
-  // reuses the earlier response instead of going back to FUT.GG; concurrent
+  // reuses the earlier response instead of fetching it again; concurrent
   // identical searches share one request. Only complete responses are kept,
   // and callers always get their own copy.
   const FUTGG_PLAYERS_CACHE_MS = 5 * 60 * 1000;
@@ -9469,6 +9469,7 @@
         if (field.key === "useTotwPlayers") return "Allow TOTW/TOTS";
         if (field.key === "useEvolutionPlayers") return "Allow evolutions";
         if (field.key === "allowConceptPlayers") return "Concept fallback";
+        if (field.key === "preserveValuableCards") return "Protect valuable cards";
         return field.label.replace(/\s*\(experimental\)\s*/i, "");
       })
       .slice(0, 6);
@@ -27140,7 +27141,7 @@
       conceptPriceAllowancePercent: 10,
       pointsSurplusValuePercent: 50,
       conceptSwapMinSaving: 5000,
-      preserveValuableCards: false,
+      preserveValuableCards: true,
       ratingRange: Object.freeze({
         ratingMin: 0,
         ratingMax: 99,
@@ -27223,6 +27224,15 @@
       idSuffix: "allow-concept-players",
       label: "Fallback on Concept Players (experimental)",
       help: "Allow concept fallback after owned players fail. Concept squads can be preview-applied, but cannot be submitted until those players are owned.",
+      scopes: Object.freeze(["challenge", "global", "multi", "set"]),
+      legacyKeys: Object.freeze([]),
+    }),
+    Object.freeze({
+      key: "preserveValuableCards",
+      path: SETTINGS_PATHS.SOLVER_PRESERVE_VALUABLE_CARDS,
+      idSuffix: "preserve-valuable-cards",
+      label: "Protect valuable cards",
+      help: "With concept fallback on, count what your own cards are worth: cheap players are bought instead of spending valuable cards when that saves at least the minimum saving set in global settings. Off: fewest coins, using your least valuable cards first.",
       scopes: Object.freeze(["challenge", "global", "multi", "set"]),
       legacyKeys: Object.freeze([]),
     }),
@@ -27768,9 +27778,6 @@
     if (solverRaw.conceptSwapMinSaving != null) {
       solver.conceptSwapMinSaving = normalizeConceptSwapMinSaving(solverRaw.conceptSwapMinSaving);
     }
-    if (solverRaw.preserveValuableCards != null) {
-      solver.preserveValuableCards = solverRaw.preserveValuableCards === true;
-    }
     if (ratingRange) solver.ratingRange = ratingRange;
     const allowedCardBuckets = readOptionalCardBucketList(
       solverRaw?.allowedCardBuckets ??
@@ -28155,7 +28162,6 @@
     conceptPriceAllowancePercent: 10,
     pointsSurplusValuePercent: 50,
     conceptSwapMinSaving: CONCEPT_SWAP_MIN_SAVING_DEFAULT,
-    preserveValuableCards: false,
     ratingRange: getSettingDefault(SETTINGS_PATHS.SOLVER_RATING_RANGE),
     allowedCardBuckets: getSettingDefault(
       SETTINGS_PATHS.SOLVER_ALLOWED_CARD_BUCKETS,
@@ -28234,9 +28240,6 @@
         fallbackSettings.pointsSurplusValuePercent),
       conceptSwapMinSaving: normalizeConceptSwapMinSaving(raw.conceptSwapMinSaving,
         fallbackSettings.conceptSwapMinSaving),
-      preserveValuableCards: typeof raw.preserveValuableCards === "boolean"
-        ? raw.preserveValuableCards
-        : fallbackSettings.preserveValuableCards === true,
       allowedCardBuckets,
       ...normalizedPool,
       excludedPlayerIds,
@@ -28259,7 +28262,6 @@
       conceptPriceAllowancePercent: globalDefaults.conceptPriceAllowancePercent,
       pointsSurplusValuePercent: globalDefaults.pointsSurplusValuePercent,
       conceptSwapMinSaving: globalDefaults.conceptSwapMinSaving,
-      preserveValuableCards: globalDefaults.preserveValuableCards,
       ratingRange: resolveEffectiveSettingFromPreferences(prefs, {
         challengeId,
         sessionScope,
@@ -28347,7 +28349,6 @@
     setSettingByPathMut(next.global, SETTINGS_PATHS.SOLVER_CONCEPT_PRICE_ALLOWANCE, normalized.conceptPriceAllowancePercent);
     setSettingByPathMut(next.global, SETTINGS_PATHS.SOLVER_POINTS_SURPLUS_VALUE, normalized.pointsSurplusValuePercent);
     setSettingByPathMut(next.global, SETTINGS_PATHS.SOLVER_CONCEPT_SWAP_MIN_SAVING, normalized.conceptSwapMinSaving);
-    setSettingByPathMut(next.global, SETTINGS_PATHS.SOLVER_PRESERVE_VALUABLE_CARDS, normalized.preserveValuableCards);
     setSettingByPathMut(
       next.global,
       SETTINGS_PATHS.SOLVER_RATING_RANGE,
@@ -30090,7 +30091,7 @@
   const fetchR2ConceptCandidatesForSolve = async ({ requirementsNormalized = [], squadSlots = [], filters = {},
     ownedDefinitionIds = new Set(), onStatus = null, eligibilityOperation = null, deadlineAt = Date.now() + 45000,
     expectedFamily = null, requiredPlayers = null, players = null, prioritize = null, requirements = [],
-    skipSeed = false, nativeBudget = {} } = {}) => {
+    skipSeed = false, ownedSolved = false, nativeBudget = {} } = {}) => {
     if (!filters.allowConceptPlayers || filters.onlyStorage) return { candidates: [], diagnostics: { source: "r2", skippedReason: "disabled" } };
     const context = getPriceActionContext();
     const cachedDefinitionIds = nativeConceptMetadataState.context === `${context.key}:${context.epoch}`
@@ -30111,59 +30112,131 @@
     const poolSettings = { ...filters, ratingRange: {
       ratingMin: filters.ratingMin ?? filters.ratingRange?.ratingMin,
       ratingMax: filters.ratingMax ?? filters.ratingRange?.ratingMax } };
-    const seed = { used: false, requests: 0 };
-    const safeTypes = new Set(['players_in_squad', 'team_rating', 'player_quality', 'player_level',
+    const seed = { used: false, requests: 0, rounds: 0 };
+    // The solver reads six concept facts: rating, rarity, nation, league, club
+    // and main position. R2 has all six, and EA's concept records matched them
+    // on every one of 690 cards checked live across 22 rarities.
+    // So the squad is solved from R2 facts and EA is asked only about the cards
+    // it actually uses. A card EA reports differently is corrected, a missing or
+    // filtered card is dropped, and the squad is solved again. Rarity groups are
+    // not in R2, so group rules keep the full lookup.
+    const seedTypes = new Set(['players_in_squad', 'team_rating', 'player_quality', 'player_level', 'player_rarity',
       'chemistry_points', 'all_players_chemistry_points', 'nation_id', 'league_id', 'club_id',
       'nation_count', 'league_count', 'club_count', 'same_nation_count', 'same_league_count', 'same_club_count']);
-    if (!skipSeed && !exactFamily && !familyMismatch && Array.isArray(players) && requirementsNormalized.length &&
-      requirementsNormalized.every(rule => safeTypes.has(rule?.type)) && Date.now() < nativeBudget.deadlineAt) {
+    if (!skipSeed && !familyMismatch && Array.isArray(players) && requirementsNormalized.length &&
+      requirementsNormalized.every(rule => seedTypes.has(rule?.type)) && Date.now() < nativeBudget.deadlineAt) {
       try {
-        // Provider hints propose IDs only. Every selected card must still pass
-        // native lookup, user filters, fresh prices and the normal worker rebuild.
-        const hints = (response?.rows ?? []).filter(row => row.solverMarketCost > 0 &&
-          !ownedDefinitionIds.has(String(row.definitionId)) &&
-          (filters.excludeSpecial !== true || row.providerRarityCode <= 1)).map(row => ({ ...row,
-            id: `concept:${row.definitionId}`, concept: true, isConcept: true, isOwned: false,
+        const idOf = p => String(p.definitionId);
+        const hintOf = row => {
+          const code = readNumeric(row.providerRarityCode) ?? 0;
+          return { ...row, id: `concept:${row.definitionId}`, concept: true, isConcept: true, isOwned: false,
+            rarityId: code, isSpecial: code > 0, isTotw: code === 3, isTotwOrTots: code === 3,
+            conceptSpecialKind: code === 3 ? 'totw' : null, groups: [],
+            isTradeable: true, tradable: true, isUntradeable: false,
             preferredPositionName: resolvePositionNameForSolver(row.preferredPositionId),
             alternativePositionIds: [row.preferredPositionId],
             alternativePositionNames: [resolvePositionNameForSolver(row.preferredPositionId)],
-            source: 'r2-provisional-hint', nativeMetadataVerified: false }));
-        const selection = selectConceptCandidatesWithCoverage(hints.slice().sort(comparePricedConceptCandidates),
-          { limit: 240, requirementsNormalized, squadSlots });
-        seed.provisionalPoolSize = selection.selected.length;
-        const started = Date.now(), provisionalDeadline = Math.min(nativeBudget.deadlineAt,
-          started + Math.min(6000, Math.max(1, (nativeBudget.deadlineAt - started) / 3)));
-        const proposal = await callSolveBridge({ players: players.concat(selection.selected), requirements,
-          requirementsNormalized, squadSlots, requiredPlayers, prioritize, filters, eligibilityOperation,
-          optimize: { globalDeadlineAt: provisionalDeadline } }, requirementsNormalized,
-          Math.max(1, provisionalDeadline - started));
-        seed.provisionalMs = Date.now() - started;
-        if (!isPriceActionContextCurrent(context)) throw new Error('EA persona changed during provisional solve');
-        const ids = proposal?.solutions?.[0]?.filter(id => id != null).map(String) ?? [];
-        const chosen = selection.selected.filter(p => ids.includes(String(p.id)));
-        if (!proposal?.solved || !chosen.length || new Set(chosen.map(p => p.definitionId)).size !== chosen.length)
-          throw new Error('no_provisional_concept_squad');
-        const checked = await hydrateExactConceptCandidates(chosen, { onStatus, deadlineAt: nativeBudget.deadlineAt,
-          maxRequests: Math.min(2, 64 - nativeBudget.requests), maxRetrySteps: 1 });
-        seed.requests = checked.diagnostics.requests; nativeBudget.requests += seed.requests;
-        if (!isPriceActionContextCurrent(context)) throw new Error('EA persona changed during seed metadata lookup');
-        const byDefinition = new Map(chosen.map(p => [String(p.definitionId), p]));
-        const facts = ['rating', 'nationId', 'leagueId', 'teamId', 'preferredPositionId'];
-        if (checked.candidates.length !== chosen.length || checked.candidates.some(p =>
-          p.isLegend || p.isHero || p.leagueId === 2118 || p.teamId === 112658 ||
-          ownedDefinitionIds.has(String(p.definitionId)) ||
-          facts.some(key => p[key] !== byDefinition.get(String(p.definitionId))?.[key])))
-          throw new Error('native_facts_changed_or_missing');
-        const { filteredPlayers: verified } = filterPlayersBySolverPoolSettings(checked.candidates, poolSettings);
-        if (verified.length !== chosen.length) throw new Error('native_filter_rejected');
+            source: 'r2-provisional-hint', nativeMetadataVerified: false };
+        };
+        const rows = (response?.rows ?? []).filter(row => row.solverMarketCost > 0 && !ownedDefinitionIds.has(String(row.definitionId)));
+        const { filteredPlayers: hints } = filterPlayersBySolverPoolSettings(rows.map(hintOf), poolSettings);
+        const hintIds = new Set(hints.map(idOf));
+        // EA records already checked for this persona replace hints without a request.
+        const cached = await hydrateExactConceptCandidates(rows, { maxRequests: 0,
+          cachedOnlyRows: exactFamily ? response?.extraCachedRows ?? [] : [] });
+        const native = new Map(), dropped = new Set();
+        const allowedCached = new Set(filterPlayersBySolverPoolSettings(cached.candidates, poolSettings).filteredPlayers.map(idOf));
+        for (const p of cached.candidates) {
+          if (!allowedCached.has(idOf(p)) || ownedDefinitionIds.has(idOf(p))) dropped.add(idOf(p));
+          else if (hintIds.has(idOf(p)) || exactFamily) native.set(idOf(p), p);
+        }
+        // Rarity only steers the solver through a rarity rule; user filters run on the EA record itself.
+        const facts = ['rating', 'nationId', 'leagueId', 'teamId', 'preferredPositionId',
+          ...(requirementsNormalized.some(rule => rule?.type === 'player_rarity') ? ['rarityId'] : [])];
+        const ownedById = new Map(players.map(p => [String(p.id), p]));
+        const seedCap = Math.min(6, Math.max(0, 64 - nativeBudget.requests));
+        let accepted = null, proposal = null, ids = [], poolNow = [];
+        for (let round = 0; round < 3 && !accepted; round += 1) {
+          seed.rounds = round + 1;
+          poolNow = hints.filter(h => !dropped.has(idOf(h))).map(h => native.get(idOf(h)) ?? h)
+            .concat([...native.values()].filter(p => !hintIds.has(idOf(p)) && !dropped.has(idOf(p))));
+          const selection = selectConceptCandidatesWithCoverage(poolNow.slice().sort(comparePricedConceptCandidates),
+            { limit: 240, requirementsNormalized, squadSlots });
+          if (!round) seed.provisionalPoolSize = exactFamily ? poolNow.length : selection.selected.length;
+          const started = Date.now(), provisionalDeadline = Math.min(nativeBudget.deadlineAt,
+            started + Math.min(6000, Math.max(1, (nativeBudget.deadlineAt - started) / 3)));
+          proposal = await callSolveBridge({ players: players.concat(selection.selected), requirements,
+            requirementsNormalized, squadSlots, requiredPlayers, prioritize, filters, eligibilityOperation,
+            ...(exactFamily ? { exactPlannerConceptPool: poolNow.slice(0, 2000) } : {}),
+            optimize: { globalDeadlineAt: provisionalDeadline } }, requirementsNormalized,
+            Math.max(1, provisionalDeadline - started));
+          seed.provisionalMs = (seed.provisionalMs ?? 0) + Date.now() - started;
+          if (!isPriceActionContextCurrent(context)) throw new Error('EA persona changed during provisional solve');
+          if (!proposal?.solved) throw new Error('no_provisional_concept_squad');
+          ids = proposal?.solutions?.[0]?.filter(id => id != null).map(String) ?? [];
+          const byId = new Map(poolNow.map(p => [String(p.id), p]));
+          const chosen = ids.map(id => byId.get(id)).filter(Boolean);
+          if (!chosen.length) {
+            // Buying does not beat the owned squad anywhere in the catalogue.
+            if (ownedSolved) {
+              seed.used = true; seed.ownedKept = true;
+              return { candidates: [], diagnostics: { ...(response?.diagnostics ?? {}), source: 'r2', seed,
+                metadataRequests: nativeBudget.requests, bulkRequests: 0, solverFamily: response?.solverFamily,
+                familyMismatch, candidatesKept: 0 } };
+            }
+            throw new Error('no_provisional_concept_squad');
+          }
+          if (new Set(chosen.map(idOf)).size !== chosen.length) throw new Error('no_provisional_concept_squad');
+          const unverified = chosen.filter(p => !native.has(idOf(p)));
+          let changed = false;
+          if (unverified.length) {
+            const remaining = seedCap - seed.requests;
+            if (remaining <= 0) throw new Error('seed_request_budget');
+            const checked = await hydrateExactConceptCandidates(unverified, { onStatus, deadlineAt: nativeBudget.deadlineAt,
+              maxRequests: Math.min(3, remaining), maxRetrySteps: 2 });
+            seed.requests += checked.diagnostics.requests; nativeBudget.requests += checked.diagnostics.requests;
+            if (!isPriceActionContextCurrent(context)) throw new Error('EA persona changed during seed metadata lookup');
+            const found = new Map(checked.candidates.map(p => [idOf(p), p]));
+            const allowed = new Set(filterPlayersBySolverPoolSettings(checked.candidates, poolSettings).filteredPlayers.map(idOf));
+            for (const hint of unverified) {
+              const real = found.get(idOf(hint));
+              if (!real || !allowed.has(idOf(hint)) || real.isLegend || real.isHero || real.leagueId === 2118 || real.teamId === 112658) {
+                dropped.add(idOf(hint)); seed.dropped = (seed.dropped ?? 0) + 1; changed = true; continue;
+              }
+              native.set(idOf(hint), real);
+              if (facts.some(key => readNumeric(real[key]) !== readNumeric(hint[key]))) { seed.corrected = (seed.corrected ?? 0) + 1; changed = true; }
+            }
+          }
+          if (!changed) {
+            // EA identities can show two versions of one player in the squad
+            // (one of them owned). Their records now carry it; solve again.
+            const seen = new Set();
+            for (const id of ids) {
+              const member = byId.has(id) ? native.get(idOf(byId.get(id))) : ownedById.get(id);
+              const key = readNumeric(member?.databaseId);
+              if (key > 0 && seen.has(key)) { changed = true; seed.identityConflicts = (seed.identityConflicts ?? 0) + 1; break; }
+              if (key > 0) seen.add(key);
+            }
+          }
+          if (!changed) accepted = chosen.map(p => native.get(idOf(p)));
+        }
+        if (!accepted) throw new Error('native_facts_changed_or_missing');
+        const verified = accepted.map(p => ({ ...p }));
+        const quoted = new Map(poolNow.map(p => [idOf(p), p.solverMarketCost]));
         await attachPriceMetaToConceptCandidates(verified);
         if (!isPriceActionContextCurrent(context)) throw new Error('EA persona changed during seed price lookup');
         if (verified.some(p => !(p.solverMarketCost > 0) || p.isExtinct)) throw new Error('seed_quote_unavailable');
-        seed.priceDrift = verified.filter(p => p.solverMarketCost !== byDefinition.get(String(p.definitionId))?.solverMarketCost).length;
+        seed.priceDrift = verified.filter(p => p.solverMarketCost !== quoted.get(idOf(p))).length;
+        // A rating/quota proof uses no positions, so it carries over when the
+        // chosen cards and their prices came back unchanged.
+        const proof = proposal?.stats?.searchOutcome?.proofScope;
+        seed.provisionalProof = exactFamily && proof && !seed.priceDrift && proposal?.stats?.costBreakdown?.complete
+          ? { poolSize: proof.poolSize, fingerprint: proof.fingerprint, objective: proposal.stats.costBreakdown.objective } : null;
         seed.used = true; seed.verified = verified.length; seed.incumbentPlayerIds = ids;
         return { candidates: verified, diagnostics: { ...(response?.diagnostics ?? {}), source: 'r2', seed,
-          nativeMetadata: { ...checked.diagnostics, verifiedFraction: null }, metadataRequests: nativeBudget.requests,
-          bulkRequests: 0, solverFamily: response?.solverFamily, familyMismatch, candidatesKept: verified.length } };
+          nativeMetadata: { requests: seed.requests, verified: verified.length, verifiedFraction: null },
+          metadataRequests: nativeBudget.requests, bulkRequests: 0, solverFamily: response?.solverFamily, familyMismatch,
+          candidatesKept: verified.length } };
       } catch (error) {
         if (!isPriceActionContextCurrent(context)) throw error;
         seed.rejectReason = String(error?.message ?? error);
@@ -30277,6 +30350,35 @@
         ];
   };
 
+  // A failing rarity rule can itself be a special requirement: EA sends
+  // "Team of the Week: Min. 1" as PLAYER_RARITY [3] (TOTS is rarity 11, or
+  // rarity group 44). Read the rule's ids, with the label as a fallback.
+  const getConceptSpecialKindsForFailingRule = (entry) => {
+    const type = String(entry?.type ?? "").toLowerCase();
+    if (type !== "player_rarity" && type !== "player_rarity_group") return [];
+    const values = (Array.isArray(entry?.ruleValues) ? entry.ruleValues : [])
+      .map((value) => Number(value))
+      .filter(Number.isFinite);
+    const label = String(entry?.label ?? "").toLowerCase();
+    const kinds = [];
+    if (
+      (type === "player_rarity" && values.includes(3)) ||
+      label.includes("team of the week") ||
+      label.includes("totw")
+    ) {
+      kinds.push("totw");
+    }
+    if (
+      (type === "player_rarity" && values.includes(11)) ||
+      (type === "player_rarity_group" && values.includes(44)) ||
+      label.includes("team of the season") ||
+      label.includes("tots")
+    ) {
+      kinds.push("tots");
+    }
+    return kinds;
+  };
+
   const hasUnsatisfiedConceptSpecialNeed = (scopeAnalysis) => {
     const specialTypes = new Set([
       "player_inform",
@@ -30293,7 +30395,8 @@
       return true;
     }
     return (scopeAnalysis?.inputs?.failingRequirements ?? []).some((entry) =>
-      specialTypes.has(String(entry?.type ?? "").toLowerCase()),
+      specialTypes.has(String(entry?.type ?? "").toLowerCase()) ||
+      getConceptSpecialKindsForFailingRule(entry).length > 0,
     );
   };
 
@@ -30323,6 +30426,7 @@
     for (const type of scopeAnalysis?.inputs?.failingTypes ?? []) addType(type);
     for (const entry of scopeAnalysis?.inputs?.failingRequirements ?? []) {
       addType(entry?.type ?? entry?.keyNameNormalized ?? entry?.keyName);
+      for (const kind of getConceptSpecialKindsForFailingRule(entry)) kinds.add(kind);
     }
     for (const hint of scopeAnalysis?.searchHints ?? []) {
       for (const axis of hint?.requiredAxes ?? []) addType(axis);
@@ -31588,10 +31692,24 @@
         case "player_min_ovr": return (p) => (readNumeric(p?.rating) ?? 0) >= values[0];
         case "player_exact_ovr": return (p) => readNumeric(p?.rating) === values[0];
         case "player_max_ovr": return (p) => (readNumeric(p?.rating) ?? 0) <= values[0];
+        case "player_rarity":
+        case "player_rarity_group": {
+          // TOTW/TOTS concepts cost more than base cards, so a price cut alone
+          // removes every card that can meet a "Team of the Week: Min. 1" rule.
+          const ids = values.map(readNumeric).filter((value) => value != null);
+          const group = rule.type === "player_rarity_group";
+          const kindOf = (p) => p?.conceptSpecialKind ?? (p?.isTots ? "tots" : p?.isTotw ? "totw" : null);
+          const wantTotw = group ? ids.includes(43) || ids.includes(44) : ids.includes(3);
+          const wantTots = group ? ids.includes(44) : ids.includes(11);
+          if (!wantTotw && !wantTots) return null;
+          return (p) => (wantTotw && kindOf(p) === "totw") || (wantTots && kindOf(p) === "tots");
+        }
         default: return null;
       }
     };
     const reserveFor = (rule) => {
+      // Keep a few special cards so one of them can fit the open slot.
+      if (rule?.type === "player_rarity" || rule?.type === "player_rarity_group") return CONCEPT_COVERAGE_RESERVE_MAX;
       const count = readRequirementNumber(rule);
       return Math.max(1, Math.min(CONCEPT_COVERAGE_RESERVE_MAX, count != null && count > 0 ? count : 1));
     };
@@ -32046,7 +32164,7 @@
 
   // ---------------------------------------------------------------------------
   // Price ladder. The cheapest squad is built from the cheapest cards of each
-  // rating near the target, so candidates come from FUT.GG sorted by price, one
+  // rating near the target, so candidates come from the player catalogue sorted by price, one
   // rung per rating, plus cheap cards for each required nation/league/club and
   // rarity. It is derived from the requirements alone, so it works even when
   // the club cannot field a squad at all.
@@ -32317,7 +32435,7 @@
         .map(String),
     );
     // The price ladder is fetched at most once per solve and shared by every stage.
-    const getLadderCandidates = async ({ skipSeed = ladderState.skipSeed } = {}) => {
+    const getLadderCandidates = async ({ skipSeed = ladderState.skipSeed, ownedSolved = false } = {}) => {
       if (!ladderState.result) {
         ladderState.result = await fetchR2ConceptCandidatesForSolve({
           requirementsNormalized,
@@ -32329,7 +32447,7 @@
           deadlineAt,
           expectedFamily: baseResult?.stats?.solverFamily,
           requiredPlayers,
-          players, prioritize, requirements, skipSeed, nativeBudget: ladderState.nativeBudget,
+          players, prioritize, requirements, skipSeed, ownedSolved, nativeBudget: ladderState.nativeBudget,
         }).catch((error) => ({
           candidates: [],
           diagnostics: { source: "r2", skippedReason: "catalogue_error", error: String(error?.message ?? error) },
@@ -32353,7 +32471,8 @@
         familyMismatch: ladderState.result?.diagnostics?.familyMismatch ?? false,
         ...(ladderState.result?.diagnostics?.seed?.used ? { seed: {
           provisionalPoolSize: ladderState.result.diagnostics.seed.provisionalPoolSize,
-          verified: ladderState.result.diagnostics.seed.verified } } : {}) } });
+          verified: ladderState.result.diagnostics.seed.verified,
+          provisionalProof: ladderState.result.diagnostics.seed.provisionalProof ?? null } } : {}) } });
     const retryWithCandidates = async (pool, retryFilters = filters) => {
       const priceLookup = await attachPriceMetaToConceptCandidates(pool);
       const selection = selectConceptCandidatesWithCoverage(
@@ -32410,7 +32529,7 @@
         onStatus?.({ phase: "concept_value", label: "Checking whether buying is cheaper than spending your cards..." });
       } catch {}
       try {
-        const ladder = await getLadderCandidates({ skipSeed: true });
+        const ladder = await getLadderCandidates({ ownedSolved: true });
         if (!ladder.candidates.length) return baseResult;
         const swap = await retryWithCandidates(ladder.candidates.slice(), { ...filters, conceptSwapMinSaving: minSaving });
         if (!swap.retryResult?.solutions?.length || !swap.retryConceptCount) return baseResult;
@@ -32528,7 +32647,7 @@
           retryCandidates,
         });
         diagnostics.retry = futggFastDiagnostics.retry;
-        console.log("[EA Data] Concept solver FUT.GG fast retry summary", {
+        console.log("[EA Data] Concept solver fast retry summary", {
           stage: "concept",
           action: "futgg_fast_retry_summary",
           label,
@@ -32641,6 +32760,10 @@
       limit: retryCandidateLimit,
       note: "cheapest_after_price_sort",
       byKind: summarizeConceptPriceSelection(candidates),
+      selectedSpecials: {
+        totw: retryCandidates.filter((p) => (p?.conceptSpecialKind ?? (p?.isTotw ? "totw" : null)) === "totw").length,
+        tots: retryCandidates.filter((p) => (p?.conceptSpecialKind ?? (p?.isTots ? "tots" : null)) === "tots").length,
+      },
     };
     diagnostics.candidateSample = candidates
       .slice(0, 12)
@@ -36302,7 +36425,7 @@
   //  - Special/TOTW/evolution: its own price, or a preservation value when it
   //    has no listing, so specials are spent only when nothing else works.
   //  - Storage: wins ties; preferred more strongly once storage is nearly full.
-  // Floors are these FUT.GG console references (2026-11-06), lowered when a
+  // Floors are these console market references (2026-11-06), lowered when a
   // priced candidate of that rating is cheaper.
   const POINTS_REFERENCE_FLOORS = Object.freeze({ 75: 650, 76: 650, 77: 650, 78: 650, 79: 650, 80: 650,
     81: 650, 82: 675, 83: 700, 84: 850, 85: 2300, 86: 4800, 87: 6800, 88: 11250, 89: 20500, 90: 34500, 91: 50000 });

@@ -85,3 +85,33 @@ test('bounded concept pools keep the only candidate that satisfies a requirement
   assert.ok(reserved >= 1);
   assert.equal(selected.length, 240);
 });
+
+test('bounded concept pools keep Team of the Week cards for a rarity rule behind cheaper golds', () => {
+  const context = load(['readNumeric', ...COVERAGE]);
+  // Live shape (max rating 86): ~240 cheap 81-86 golds from the catalogue
+  // sort ahead of every TOTW concept, which costs more.
+  const cheap = Array.from({ length: 240 }, (_, i) => ({ id: 'g' + i, definitionId: i + 1,
+    rating: 81 + (i % 6), rarityId: 1, solverMarketCost: 300 + i }));
+  const totw = Array.from({ length: 6 }, (_, i) => ({ id: 't' + i, definitionId: 1000 + i, rating: 80 + i,
+    rarityId: 3, isTotw: true, conceptSpecialKind: 'totw', solverMarketCost: 9000 + i }));
+  const tots = { id: 'tots', definitionId: 2000, rating: 85, rarityId: 11, isTots: true,
+    conceptSpecialKind: 'tots', solverMarketCost: 9500 };
+  const rules = [
+    { type: 'player_rarity', op: 'min', count: 1, value: [3], label: 'Team of the Week: Min. 1 Players' },
+    { type: 'team_rating', op: 'min', value: [81] },
+    { type: 'players_in_squad', op: 'exact', value: [11] },
+  ];
+  const { selected } = context.selectConceptCandidatesWithCoverage([...cheap, ...totw, tots], {
+    limit: 240, requirementsNormalized: rules, squadSlots: [] });
+  assert.equal(selected.length, 240);
+  assert.ok(selected.filter(p => p.conceptSpecialKind === 'totw').length >= 4, 'TOTW concepts survive the cap');
+  assert.ok(!selected.some(p => p.id === 'tots'), 'A TOTW rule does not reserve TOTS cards');
+
+  const group = context.selectConceptCandidatesWithCoverage([...cheap, ...totw, tots], { limit: 240,
+    requirementsNormalized: [{ type: 'player_rarity_group', op: 'min', count: 1, value: [44] }], squadSlots: [] });
+  assert.ok(group.selected.some(p => p.id === 'tots') && group.selected.some(p => p.isTotw),
+    'TOTW or TOTS group reserves both kinds');
+  const rare = context.selectConceptCandidatesWithCoverage([...cheap, ...totw], { limit: 240,
+    requirementsNormalized: [{ type: 'player_rarity', op: 'min', count: 1, value: [1], label: 'Rare: Min. 1' }], squadSlots: [] });
+  assert.ok(!rare.selected.some(p => p.isTotw), 'A rare rule reserves no specials');
+});

@@ -17,11 +17,34 @@ const popcount = (mask) => {
   return count;
 };
 
+const masksByCardinality = new Map();
+const matchingMasks = (n, size) => {
+  if (n <= 11) {
+    if (!masksByCardinality.has(n)) {
+      const buckets = Array.from({ length: n + 1 }, () => []);
+      for (let mask = 0; mask < (1 << n); mask++) buckets[popcount(mask)].push(mask);
+      masksByCardinality.set(n, buckets);
+    }
+    return masksByCardinality.get(n)[size];
+  }
+  // Preserve the existing general path outside ordinary SBC squad sizes.
+  return (function* () {
+    for (let mask = 0; mask < (1 << n); mask++) if (popcount(mask) === size) yield mask;
+  })();
+};
+
 const pointsForCount = (count, t1, t2, t3) => {
   if (count >= t3) return 3;
   if (count >= t2) return 2;
   if (count >= t1) return 1;
   return 0;
+};
+
+// pointsForCount for every count 0..n, for table lookups in hot loops.
+const pointTable = (n, t1, t2, t3) => {
+  const table = new Int8Array(n + 1);
+  for (let count = 0; count <= n; count += 1) table[count] = pointsForCount(count, t1, t2, t3);
+  return table;
 };
 
 const countByAttr = (players, attr) => {
@@ -110,10 +133,31 @@ export const computeBestChemistryAssignment = (players, slots) => {
     return slotPos == null ? null : String(slotPos);
   });
 
+  // Locked slots keep their actual item: that item may only use its slot and
+  // no other player may take it. Apply preserves locks, so validating any
+  // other arrangement would describe a squad that cannot be produced.
+  const forcedSlotByPlayer = new Map();
+  const lockedSlots = new Set();
+  const lockViolations = [];
+  for (let slotIndex = 0; slotIndex < n; slotIndex += 1) {
+    const lockedId = workingSlots[slotIndex]?.lockedItemId;
+    if (lockedId == null) continue;
+    lockedSlots.add(slotIndex);
+    const playerIndex = workingPlayers.findIndex(
+      (player) => player?.id != null && String(player.id) === String(lockedId),
+    );
+    if (playerIndex < 0) lockViolations.push(String(lockedId));
+    else forcedSlotByPlayer.set(playerIndex, slotIndex);
+  }
+
   // Build edges: player -> slots they can play.
   const edges = new Array(n).fill(null).map(() => []);
   for (let playerIndex = 0; playerIndex < n; playerIndex += 1) {
+    const forcedSlot = forcedSlotByPlayer.get(playerIndex);
     for (let slotIndex = 0; slotIndex < n; slotIndex += 1) {
+      if (forcedSlot != null ? slotIndex !== forcedSlot : lockedSlots.has(slotIndex)) {
+        continue;
+      }
       const slotPosName = slotPosNames[slotIndex];
       if (!slotPosName) continue;
       if (positionSets[playerIndex]?.has(slotPosName)) {
@@ -125,16 +169,20 @@ export const computeBestChemistryAssignment = (players, slots) => {
   // In SBC, players out of position contribute 0 chem and do not count towards chemistry
   // thresholds for other players. So chemistry counts are computed from the subset of
   // players that are on-position in the final assignment.
-  const tryMatch = (playerIndex, seen, matchToPlayer, allowedMask) => {
-    for (const slotIndex of edges[playerIndex] || []) {
-      if (seen[slotIndex]) continue;
-      seen[slotIndex] = true;
+  const seenStamp = new Int32Array(n);
+  let stamp = 0;
+  const tryMatch = (playerIndex, matchToPlayer, allowedMask) => {
+    const playerEdges = edges[playerIndex];
+    for (let e = 0; e < playerEdges.length; e += 1) {
+      const slotIndex = playerEdges[e];
+      if (seenStamp[slotIndex] === stamp) continue;
+      seenStamp[slotIndex] = stamp;
       const other = matchToPlayer[slotIndex];
       if (other === -1) {
         matchToPlayer[slotIndex] = playerIndex;
         return true;
       }
-      if ((allowedMask & (1 << other)) && tryMatch(other, seen, matchToPlayer, allowedMask)) {
+      if ((allowedMask & (1 << other)) && tryMatch(other, matchToPlayer, allowedMask)) {
         matchToPlayer[slotIndex] = playerIndex;
         return true;
       }
@@ -147,8 +195,8 @@ export const computeBestChemistryAssignment = (players, slots) => {
     let sizeMatched = 0;
     for (let playerIndex = 0; playerIndex < n; playerIndex += 1) {
       if (!(allowedMask & (1 << playerIndex))) continue;
-      const seen = new Array(n).fill(false);
-      if (tryMatch(playerIndex, seen, matchToPlayer, allowedMask)) {
+      stamp += 1;
+      if (tryMatch(playerIndex, matchToPlayer, allowedMask)) {
         sizeMatched += 1;
       }
     }
@@ -166,26 +214,107 @@ export const computeBestChemistryAssignment = (players, slots) => {
   let bestTotalChem = -1;
   let bestMinChem = -1;
 
-  for (let mask = 0; mask <= fullMask; mask += 1) {
-    if (popcount(mask) !== maxOnPos) continue;
+  // The chosen subset is the matchable mask with the highest total chemistry,
+  // then the highest minimum, earliest in ascending mask order on a tie. So
+  // every mask is scored first (attribute values as small integer ids, with
+  // the same equality and null handling as countByAttr; masks holding a
+  // player with no playable slot skipped, as they can never fully match) and
+  // the matching is only run in that preference order until one succeeds.
+  const attributeIds = (attr) => {
+    const ids = new Map();
+    return workingPlayers.map((player) => {
+      const value = player?.[attr];
+      if (value == null) return -1;
+      if (!ids.has(value)) ids.set(value, ids.size);
+      return ids.get(value);
+    });
+  };
+  const clubIds = attributeIds("teamId");
+  const leagueIds = attributeIds("leagueId");
+  const nationIds = attributeIds("nationId");
+  const clubCounts = new Int32Array(n);
+  const leagueCounts = new Int32Array(n);
+  const nationCounts = new Int32Array(n);
+  const allClubCounts = new Int32Array(n);
+  const allLeagueCounts = new Int32Array(n);
+  const allNationCounts = new Int32Array(n);
+  for (let i = 0; i < n; i += 1) {
+    if (clubIds[i] >= 0) allClubCounts[clubIds[i]] += 1;
+    if (leagueIds[i] >= 0) allLeagueCounts[leagueIds[i]] += 1;
+    if (nationIds[i] >= 0) allNationCounts[nationIds[i]] += 1;
+  }
+  const clubPoints = pointTable(n, 2, 4, 7);
+  const leaguePoints = pointTable(n, 3, 5, 8);
+  const nationPoints = pointTable(n, 2, 5, 8);
+  let playableMask = 0;
+  for (let i = 0; i < n; i += 1) if (edges[i].length) playableMask |= 1 << i;
 
-    const { matchToPlayer, sizeMatched } = findMatchingForMask(mask);
-    if (sizeMatched !== maxOnPos) continue;
-
-    const chemEval = computeChemistryFromMask(workingPlayers, mask);
-    const totalChem = chemEval.totalChem;
-    const minChem = chemEval.minChem;
-
-    const better =
-      totalChem > bestTotalChem ||
-      (totalChem === bestTotalChem && maxOnPos > popcount(bestAllowedMask)) ||
-      (totalChem === bestTotalChem && maxOnPos === popcount(bestAllowedMask) && minChem > bestMinChem);
-
-    if (!better) continue;
-    bestAllowedMask = mask;
-    bestMatchToPlayer = matchToPlayer;
-    bestTotalChem = totalChem;
-    bestMinChem = minChem;
+  // Highest possible key: every on-position player at 3 chemistry.
+  const perfectKey = maxOnPos > 0 ? maxOnPos * 12 + 3 : 0;
+  const candidateMasks = [];
+  const candidateKeys = [];
+  for (const mask of matchingMasks(n, maxOnPos)) {
+    if (mask & ~playableMask) continue;
+    clubCounts.set(allClubCounts);
+    leagueCounts.set(allLeagueCounts);
+    nationCounts.set(allNationCounts);
+    for (let i = 0; i < n; i += 1) {
+      if (mask & (1 << i)) continue;
+      if (clubIds[i] >= 0) clubCounts[clubIds[i]] -= 1;
+      if (leagueIds[i] >= 0) leagueCounts[leagueIds[i]] -= 1;
+      if (nationIds[i] >= 0) nationCounts[nationIds[i]] -= 1;
+    }
+    let totalChem = 0;
+    let minChem = 3;
+    for (let i = 0; i < n; i += 1) {
+      if (!(mask & (1 << i))) continue;
+      const sum =
+        (clubIds[i] >= 0 ? clubPoints[clubCounts[clubIds[i]]] : 0) +
+        (leagueIds[i] >= 0 ? leaguePoints[leagueCounts[leagueIds[i]]] : 0) +
+        (nationIds[i] >= 0 ? nationPoints[nationCounts[nationIds[i]]] : 0);
+      const chem = sum < 3 ? sum : 3;
+      totalChem += chem;
+      if (chem < minChem) minChem = chem;
+    }
+    if (mask === 0) minChem = 0;
+    const key = totalChem * 4 + minChem;
+    if (key === perfectKey) {
+      // Nothing can score higher, and every earlier mask with this key
+      // already failed to match, so the first match here is the answer.
+      const { matchToPlayer, sizeMatched } = findMatchingForMask(mask);
+      if (sizeMatched === maxOnPos) {
+        bestAllowedMask = mask;
+        bestMatchToPlayer = matchToPlayer;
+        bestTotalChem = totalChem;
+        bestMinChem = minChem;
+        break;
+      }
+      continue;
+    }
+    candidateMasks.push(mask);
+    candidateKeys.push(key);
+  }
+  // Try the highest key first, ascending mask order within a key, and fall
+  // to the next key only if none of its masks can be fully matched.
+  while (bestTotalChem < 0) {
+    let topKey = -1;
+    for (let index = 0; index < candidateKeys.length; index += 1) {
+      if (candidateKeys[index] > topKey) topKey = candidateKeys[index];
+    }
+    if (topKey < 0) break;
+    for (let index = 0; index < candidateKeys.length; index += 1) {
+      if (candidateKeys[index] !== topKey) continue;
+      candidateKeys[index] = -1;
+      const mask = candidateMasks[index];
+      const { matchToPlayer, sizeMatched } = findMatchingForMask(mask);
+      if (sizeMatched !== maxOnPos) continue;
+      bestAllowedMask = mask;
+      bestMatchToPlayer = matchToPlayer;
+      bestTotalChem = topKey >> 2;
+      bestMinChem = topKey & 3;
+      break;
+    }
+    if (bestTotalChem >= 0) break;
   }
 
   // If we couldn't find any subset (shouldn't happen), fall back to no on-position players.
@@ -206,6 +335,12 @@ export const computeBestChemistryAssignment = (players, slots) => {
     usedPlayers.add(playerIndex);
   }
 
+  // Off-position locked players still occupy their own slot.
+  for (const [playerIndex, slotIndex] of forcedSlotByPlayer) {
+    if (usedPlayers.has(playerIndex)) continue;
+    slotToPlayerIndex[slotIndex] = playerIndex;
+    usedPlayers.add(playerIndex);
+  }
   const remainingPlayers = [];
   for (let playerIndex = 0; playerIndex < n; playerIndex += 1) {
     if (!usedPlayers.has(playerIndex)) remainingPlayers.push(playerIndex);
@@ -255,12 +390,34 @@ export const computeBestChemistryAssignment = (players, slots) => {
     onPosition,
     // The best-case chem each player can contribute in the chosen assignment (0 if off-position).
     potentialByPlayer: chemEval.perPlayerChem,
+    lockViolation: lockViolations.length ? lockViolations : null,
   };
 };
 
-export const normalizeSlotsForChemistry = (squadSlots, requiredPlayers = null) => {
+const readLockedItemId = (slot, preserveOccupiedSlots) => {
+  const mandatory =
+    (preserveOccupiedSlots && slot?.isValid === true) ||
+    slot?.isBrick === true ||
+    slot?.isLocked === true ||
+    slot?.isEditable === false;
+  if (!mandatory) return null;
+  const item = slot?.item;
+  if (!item || typeof item !== "object") return null;
+  const concept =
+    typeof item.isConcept === "function" ? item.isConcept() : Boolean(item.concept);
+  if (concept || item.id == null) return null;
+  const id = String(item.id);
+  return id && id !== "0" ? id : null;
+};
+
+export const normalizeSlotsForChemistry = (
+  squadSlots,
+  requiredPlayers = null,
+  options = {},
+) => {
   const list = Array.isArray(squadSlots) ? squadSlots : [];
   const required = toNumber(requiredPlayers);
+  const preserveOccupiedSlots = options?.preserveOccupiedSlots === true;
   const filtered = list
     .map((slot, index) => {
       if (!slot || typeof slot !== "object") return null;
@@ -269,6 +426,7 @@ export const normalizeSlotsForChemistry = (squadSlots, requiredPlayers = null) =
       return {
         slotIndex: slotIndex == null ? index : slotIndex,
         positionName: positionName == null ? null : String(positionName),
+        lockedItemId: readLockedItemId(slot, preserveOccupiedSlots),
       };
     })
     .filter((slot) => slot && slot.positionName);

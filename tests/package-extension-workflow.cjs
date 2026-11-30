@@ -35,6 +35,9 @@ test('GitHub packaging includes the complete runtime module graph', () => {
     assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
     assert.ok(fs.existsSync(path.join(bundle, 'page/futgg-prices.js')));
     assert.ok(fs.existsSync(path.join(bundle, 'solver/points-solver.js')));
+    assert.ok(fs.existsSync(path.join(bundle, 'solver/cost-policy.js')));
+    assert.equal(fs.existsSync(path.join(bundle, 'solver/person-group-planner.js')), false,
+      'Rejected experiment stays outside the production module graph');
   } finally {
     assert.equal(path.dirname(bundle), tempParent, 'cleanup stays in the test temp directory');
     fs.rmSync(bundle, {recursive: true, force: true});

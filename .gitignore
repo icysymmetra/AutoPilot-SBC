@@ -5,12 +5,18 @@ Thumbs.db
 *.tmp
 *.swp
 *.mjs
+!tests/*.mjs
+!tests/experimental/*.mjs
+!solver/*.test.mjs
 .vscode/
 .idea/
 
 # Local captures and replay/debug tooling (not for repo)
 data/
 scripts/
+!scripts/
+scripts/*
+!scripts/changelog-entry.js
 !data/
 data/*
 !data/changelog.json
@@ -25,6 +31,7 @@ task_plan.md
 # Local replay reports
 replay-report-*.json
 benchmark-runs/
+/artifacts/
 syncflag.txt
 EA-FC-SOLVER-TEST/
 EAFC-SBC-Solver-Pack/

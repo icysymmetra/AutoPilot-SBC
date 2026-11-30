@@ -25,7 +25,7 @@ const assert=require('node:assert/strict');
     await page.goto('http://127.0.0.1:8767/tests/fixtures/autopilot-settings.html');
     await page.getByText('No unsaved changes',{exact:true}).waitFor();
     check('opening settings requires no stylesheet request',styleRequests===0);
-    check('CSS is present before the detached settings surface is mounted',await page.evaluate(()=>{const s=AutopilotSettingsTab.createSurface(fixture.api);const r=s.host.shadowRoot;const ready=r.firstElementChild.tagName==='STYLE'&&r.firstElementChild.textContent===AutopilotSettingsCSS&&r.querySelector('.workspace');s.dispose();return !!ready}));
+    check('CSS is present before the detached settings surface is mounted',await page.evaluate(()=>{const s=AutopilotSettingsTab.createSurface(fixture.api);const r=s.host.shadowRoot;const ready=r.firstElementChild.tagName==='STYLE'&&r.firstElementChild.textContent.startsWith(AutopilotSettingsCSS)&&r.querySelector('.workspace');s.dispose();return !!ready}));
     check('cold-cache settings open already styled without a loading overlay',await page.locator('.autopilot-settings').evaluate(root=>getComputedStyle(root).visibility==='visible'&&getComputedStyle(root).backgroundColor==='rgb(16, 24, 32)'&&!root.inert));
     const shadow=()=>page.locator('.ea-data-autopilot-native-view');
     const value=key=>page.locator(`[data-rating-handle=${key}]`).getAttribute('aria-valuenow');
@@ -103,6 +103,10 @@ const assert=require('node:assert/strict');
     await page.getByRole('button',{name:'Discard changes',exact:true}).click();
     await page.getByRole('button',{name:'Changelog, version 1.11.3',exact:true}).click();
     check('version chip invokes the real adapter action',await page.evaluate(()=>fixture.changelogCount)===1);
+    const discord=shadow().locator('a.discord-link');
+    check('Discord invite opens the official server in a new tab without an opener',await discord.getAttribute('href')==='https://discord.gg/mSxRcTqxqk'&&
+      await discord.getAttribute('target')==='_blank'&&(await discord.getAttribute('rel')).split(' ').includes('noopener')&&
+      await discord.getAttribute('aria-label')==='Join the AutopilotSBC Discord server (opens in a new tab)');
 
     const layouts=[];
     for(const width of [1920,1440,768,390]){
@@ -110,11 +114,14 @@ const assert=require('node:assert/strict');
       for(const tab of ['Player pool','Card types','Exclusions 2']){
         await page.getByRole('tab',{name:tab,exact:true}).click();
         const m=await shadow().evaluate(host=>{const r=host.shadowRoot;const rect=s=>r.querySelector(s)?.getBoundingClientRect();
-          const panel=rect('.unified-panel'),head=rect('.head-frame'),save=rect('.selected-save-frame');
+          const panel=rect('.unified-panel'),head=rect('.head-frame'),save=rect('.selected-save-frame'),discord=rect('.discord-link'),version=rect('.version-label');
           return{width:host.clientWidth,panel:Math.round(panel.width),headX:Math.round(head.left),panelX:Math.round(panel.left),saveX:Math.round(save.left),
             overflow:host.scrollWidth>host.clientWidth,saveBottom:Math.round(rect('.savebar').bottom),viewBottom:Math.round(host.getBoundingClientRect().bottom),
-            helper:r.querySelector('.rating-instruction')?getComputedStyle(r.querySelector('.rating-instruction')).fontSize:null};});
+            helper:r.querySelector('.rating-instruction')?getComputedStyle(r.querySelector('.rating-instruction')).fontSize:null,
+            discordInFrame:discord.right<=version.left&&discord.left>=head.left&&discord.width>0&&version.right<=head.right,
+            discordText:getComputedStyle(r.querySelector('.discord-text')).display!=='none'};});
         check(`layout ${width} ${tab}`,!m.overflow&&m.headX===m.panelX&&m.saveX===m.panelX&&m.saveBottom<=m.viewBottom);
+        check(`Discord ${width} ${tab}: pill beside the version chip, icon only on phones`,m.discordInFrame&&m.discordText===(width>600));
         layouts.push({width,tab,...m});
         await page.screenshot({path:path.join(shotdir,`${width}-${tab.replace(/ /g,'-')}.png`)});
       }

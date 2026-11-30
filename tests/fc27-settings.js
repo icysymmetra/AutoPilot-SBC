@@ -18,9 +18,50 @@ const load = name => {
 };
 load('resolveSolverSettingsFromPreferences');
 load('filterPlayersBySolverPoolSettings');
+load('normalizePreferences');
+load('normalizeSolverSettingsInput');
 
-test('all seven toggles honor global, challenge and session settings, including explicit false', () => {
-  assert.equal(context.SOLVER_TOGGLE_FIELDS.length, 7);
+test('concept allowance defaults to ten and preserves a saved zero independently of pool toggles', () => {
+  const resolve = global => context.resolveSolverSettingsFromPreferences({ global: { solver: global } });
+  assert.equal(resolve({}).conceptPriceAllowancePercent, 10);
+  assert.equal(resolve({ conceptPriceAllowancePercent: 0 }).conceptPriceAllowancePercent, 0);
+  const normalized = context.normalizePreferences({ global: { solver: { conceptPriceAllowancePercent: 25 } } });
+  assert.equal(normalized.global.solver.conceptPriceAllowancePercent, 25);
+  assert.equal(context.normalizeSolverSettingsInput({ conceptPriceAllowancePercent: 101 }).conceptPriceAllowancePercent, 100);
+});
+
+test('points surplus value defaults to fifty and clamps saved values', () => {
+  const resolve = global => context.resolveSolverSettingsFromPreferences({ global: { solver: global } });
+  assert.equal(resolve({}).pointsSurplusValuePercent, 50);
+  assert.equal(resolve({ pointsSurplusValuePercent: 0 }).pointsSurplusValuePercent, 0);
+  const normalized = context.normalizePreferences({ global: { solver: { pointsSurplusValuePercent: 30 } } });
+  assert.equal(normalized.global.solver.pointsSurplusValuePercent, 30);
+  assert.equal(context.normalizeSolverSettingsInput({ pointsSurplusValuePercent: 150 }).pointsSurplusValuePercent, 100);
+});
+
+test('buy-instead margin defaults to 5000 coins and clamps saved values', () => {
+  const resolve = global => context.resolveSolverSettingsFromPreferences({ global: { solver: global } });
+  assert.equal(resolve({}).conceptSwapMinSaving, 5000);
+  assert.equal(resolve({ conceptSwapMinSaving: 0 }).conceptSwapMinSaving, 0);
+  const normalized = context.normalizePreferences({ global: { solver: { conceptSwapMinSaving: 12000 } } });
+  assert.equal(normalized.global.solver.conceptSwapMinSaving, 12000);
+  assert.equal(context.normalizeSolverSettingsInput({ conceptSwapMinSaving: -5 }).conceptSwapMinSaving, 0);
+});
+
+test('protecting valuable cards is on by default, keeps a saved off, and is a scoped toggle', () => {
+  const resolve = global => context.resolveSolverSettingsFromPreferences({ global: { solver: global } });
+  assert.equal(resolve({}).preserveValuableCards, true);
+  assert.equal(resolve({ preserveValuableCards: false }).preserveValuableCards, false);
+  const normalized = context.normalizePreferences({ global: { solver: { preserveValuableCards: false } } });
+  assert.equal(normalized.global.solver.preserveValuableCards, false);
+  assert.equal(context.normalizePreferences({ global: { solver: {} } }).global.solver.preserveValuableCards, true);
+  assert.equal(context.normalizeSolverSettingsInput({ preserveValuableCards: 'yes' }).preserveValuableCards, true);
+  const field = context.SOLVER_TOGGLE_FIELDS.find(f => f.key === 'preserveValuableCards');
+  assert.deepEqual([...field.scopes].sort(), ['challenge', 'global', 'multi', 'set']);
+});
+
+test('all eight toggles honor global, challenge and session settings, including explicit false', () => {
+  assert.equal(context.SOLVER_TOGGLE_FIELDS.length, 8);
   for (const field of context.SOLVER_TOGGLE_FIELDS) {
     const prefs = { global: { solver: { [field.key]: true } }, perChallenge: { 27: { solver: { [field.key]: false } } } };
     const resolve = options => context.resolveSolverSettingsFromPreferences(prefs, options);

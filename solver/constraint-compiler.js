@@ -28,10 +28,38 @@ export const REQUIREMENT_KEYS = [
   "loan_players",
   "player_level",
   "legend_count",
-  "num_trophy_required",
   "chemistry_points",
   "all_players_chemistry_points",
+  "player_combined",
 ];
+
+// Native combined requirements (several eligibility keys in one requirement)
+// count slots that satisfy every component. EA's validator supports exactly
+// these component keys; anything else must stay unsupported.
+export const COMBINED_COMPONENT_TYPES = new Set([
+  "nation_id",
+  "league_id",
+  "club_id",
+  "player_min_ovr",
+  "player_max_ovr",
+  "player_exact_ovr",
+  "player_tradability",
+]);
+
+// Types whose predicate needs explicit identity/threshold values. A rule of one
+// of these types without usable values is malformed and must not be treated
+// as satisfied.
+const VALUE_REQUIRED_TYPES = new Set([
+  "nation_id",
+  "league_id",
+  "club_id",
+  "player_min_ovr",
+  "player_max_ovr",
+  "player_exact_ovr",
+  "player_tradability",
+  "player_rarity",
+  "player_geo_region",
+]);
 
 const TYPE_ALIASES = {
   player_count: "players_in_squad",
@@ -137,6 +165,7 @@ const CATEGORY_BY_TYPE = {
   same_club_count: "squad_composition",
   first_owner_players_count: "ownership",
   player_tradability: "ownership",
+  player_combined: "identity_quota",
   chemistry_points: "chemistry",
   all_players_chemistry_points: "chemistry",
 };
@@ -167,6 +196,7 @@ const DERIVED_COUNT_ALLOWED_TYPES = new Set([
   "all_players_chemistry_points",
   "legend_count",
   "num_trophy_required",
+  "first_owner_players_count",
 ]);
 
 export const toNumber = (value) => {
@@ -331,47 +361,47 @@ const resolveConstraintTarget = (constraint, fallbackSquadSize) => {
   return null;
 };
 
-export const compileConstraintSet = (requirementsNormalized = [], options = {}) => {
-  const fallbackSquadSize =
-    toNumber(options?.fallbackSquadSize) ?? DEFAULT_FALLBACK_SQUAD_SIZE;
-  const list = Array.isArray(requirementsNormalized) ? requirementsNormalized : [];
-  const constraints = [];
-  const unsupportedRules = [];
-
-  for (let index = 0; index < list.length; index += 1) {
-    const raw = list[index];
-    if (!raw) continue;
-
-    const type = normalizeRequirementType(raw);
-    if (!type || !REQUIREMENT_KEYS.includes(type)) {
-      unsupportedRules.push(raw);
-      continue;
-    }
-
-    const rawValues = extractValues(raw.value)
-      .map(normalizeValueItem)
-      .filter((value) => value !== null && value !== undefined && value !== "");
-    const values = deriveValuesFromLabel({ ...raw, type }, rawValues);
-    const baseCount = toNumber(raw.count);
-    const derivedCount = toNumber(raw.derivedCount);
-    const count =
-      derivedCount != null &&
-      (baseCount == null || baseCount === -1) &&
-      DERIVED_COUNT_ALLOWED_TYPES.has(type)
+const compileLeaf = (raw, index, fallbackSquadSize) => {
+  const type = normalizeRequirementType(raw);
+  if (!type || !REQUIREMENT_KEYS.includes(type) || type === "player_combined") {
+    return { error: "unsupported" };
+  }
+  const rawValues = extractValues(raw.value)
+    .map(normalizeValueItem)
+    .filter((value) => value !== null && value !== undefined && value !== "");
+  const values = deriveValuesFromLabel({ ...raw, type }, rawValues);
+  if (VALUE_REQUIRED_TYPES.has(type) && !values.length) {
+    return { error: "malformed" };
+  }
+  const baseCount = toNumber(raw.count);
+  const derivedCount = toNumber(raw.derivedCount);
+  // EA keeps the first-owner target in the value for every scope; the count
+  // field is not consulted by the native validator for that key.
+  const valueTarget =
+    type === "first_owner_players_count"
+      ? (values.map(toNumber).find((value) => value != null) ?? null)
+      : null;
+  const count =
+    valueTarget != null
+      ? valueTarget
+      : derivedCount != null &&
+          (baseCount == null || baseCount === -1) &&
+          DERIVED_COUNT_ALLOWED_TYPES.has(type)
         ? derivedCount
         : baseCount;
-    const op =
-      raw.op ||
-      scopeNameToOp(raw.scopeName) ||
-      scopeNameToOp(raw.scope) ||
-      (count != null ? "min" : null);
-    const category = categoryForType(type);
-    const target = resolveConstraintTarget(
-      { type, op, count, values },
-      fallbackSquadSize
-    );
-
-    constraints.push({
+  const op =
+    raw.op ||
+    scopeNameToOp(raw.scopeName) ||
+    scopeNameToOp(raw.scope) ||
+    (count != null ? "min" : null);
+  if (!op) return { error: "malformed" };
+  const category = categoryForType(type);
+  const target = resolveConstraintTarget(
+    { type, op, count, values },
+    fallbackSquadSize
+  );
+  return {
+    constraint: {
       id: `c_${index + 1}`,
       index,
       category,
@@ -381,8 +411,92 @@ export const compileConstraintSet = (requirementsNormalized = [], options = {}) 
       target,
       values,
       raw,
+    },
+  };
+};
+
+const readGroupId = (raw) => {
+  const id = raw?.groupId;
+  return id == null || id === "" ? null : String(id);
+};
+
+export const compileConstraintSet = (requirementsNormalized = [], options = {}) => {
+  const fallbackSquadSize =
+    toNumber(options?.fallbackSquadSize) ?? DEFAULT_FALLBACK_SQUAD_SIZE;
+  const list = Array.isArray(requirementsNormalized) ? requirementsNormalized : [];
+  const constraints = [];
+  const unsupportedRules = [];
+  const malformedRules = [];
+  const groups = new Map();
+
+  for (let index = 0; index < list.length; index += 1) {
+    const raw = list[index];
+    if (!raw) continue;
+    const groupId = readGroupId(raw);
+    if (groupId != null) {
+      if (!groups.has(groupId)) groups.set(groupId, { index, leaves: [] });
+      groups.get(groupId).leaves.push({ raw, index });
+      continue;
+    }
+    const compiled = compileLeaf(raw, index, fallbackSquadSize);
+    if (compiled.error === "malformed") malformedRules.push(raw);
+    else if (compiled.error) unsupportedRules.push(raw);
+    else constraints.push(compiled.constraint);
+  }
+
+  for (const [groupId, group] of groups) {
+    const components = [];
+    let failure = null;
+    for (const leaf of group.leaves) {
+      // Components carry their own value; the group shares one count/scope.
+      const compiled = compileLeaf(
+        { ...leaf.raw, count: 1, derivedCount: null, op: "min" },
+        leaf.index,
+        fallbackSquadSize
+      );
+      if (compiled.error) {
+        failure = compiled.error;
+        break;
+      }
+      if (!COMBINED_COMPONENT_TYPES.has(compiled.constraint.type)) {
+        failure = "unsupported";
+        break;
+      }
+      components.push(compiled.constraint);
+    }
+    const first = group.leaves[0].raw;
+    if (failure || components.length < 2) {
+      const target = failure === "unsupported" ? unsupportedRules : malformedRules;
+      target.push({ ...first, groupId, keyName: first.keyName ?? "PLAYER_COUNT_COMBINED" });
+      continue;
+    }
+    const count = toNumber(first.count);
+    const op =
+      first.op || scopeNameToOp(first.scopeName) || scopeNameToOp(first.scope) || null;
+    if (count == null || count < 0 || !op) {
+      malformedRules.push({ ...first, groupId, keyName: first.keyName ?? "PLAYER_COUNT_COMBINED" });
+      continue;
+    }
+    constraints.push({
+      id: `c_${group.index + 1}`,
+      index: group.index,
+      category: "identity_quota",
+      type: "player_combined",
+      op,
+      count,
+      target: count,
+      values: [],
+      components,
+      raw: {
+        ...first,
+        type: "player_combined",
+        groupId,
+        count,
+        components: group.leaves.map((leaf) => leaf.raw),
+      },
     });
   }
+  constraints.sort((a, b) => a.index - b.index);
 
   const byType = {};
   const byCategory = {};
@@ -406,10 +520,12 @@ export const compileConstraintSet = (requirementsNormalized = [], options = {}) 
   return {
     constraints,
     unsupportedRules,
+    malformedRules,
     summary: {
       ruleCount: list.length,
       compiledCount: constraints.length,
       unsupportedCount: unsupportedRules.length,
+      malformedCount: malformedRules.length,
       byType,
       byCategory,
       squadSizeTarget,

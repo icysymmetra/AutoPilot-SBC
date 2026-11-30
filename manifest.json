@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AutopilotSBC | FC27 SBC Solver",
-  "version": "1.12.3",
+  "version": "1.13.0",
   "description": "Automation tool for SBC solving in the FC27 Web App || 100% FREE UNLIMITED USAGE.",
   "icons": {
     "16": "icons/icon16.png",
@@ -50,13 +50,12 @@
         "page/ea-data-bridge.css",
         "data/changelog.json",
         "solver/solver.js",
+        "solver/cost-policy.js",
         "solver/chemistry.js",
         "solver/constraint-compiler.js",
-        "solver/worker.js",
         "solver/points-solver.js",
         "solver/concept-players.js",
-        "solver/glpk.js",
-        "solver/glpk.wasm",
+        "solver/exact-planner.js",
         "page/autopilot-settings-controls.js",
         "page/autopilot-settings-tab.js",
         "page/autopilot-settings.css"

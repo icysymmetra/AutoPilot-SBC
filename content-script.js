@@ -216,6 +216,8 @@ const PREF_BRIDGE_RES = "EA_DATA_PREF_RES";
 const PREF_ALLOWED_KEYS = new Set(["eaData.preferences.v1"]);
 const PRICE_BRIDGE_REQUEST = "EA_DATA_PRICE_REQUEST";
 const PRICE_BRIDGE_RESPONSE = "EA_DATA_PRICE_RESPONSE";
+const PURCHASE_BRIDGE_REQUEST = "EA_DATA_PURCHASE_RECEIPT_REQUEST";
+const PURCHASE_BRIDGE_RESPONSE = "EA_DATA_PURCHASE_RECEIPT_RESPONSE";
 const FUTGG_PLAYERS_BRIDGE_REQUEST = "EA_DATA_FUTGG_PLAYERS_REQUEST";
 const FUTGG_PLAYERS_BRIDGE_RESPONSE = "EA_DATA_FUTGG_PLAYERS_RESPONSE";
 
@@ -646,7 +648,8 @@ const handlePriceBridgeRequest = async (data) => {
     chrome.runtime.sendMessage(
       {
         type: PRICE_BRIDGE_REQUEST,
-        payload: { ids: Array.isArray(ids) ? ids : [], requestId, platform: data?.platform === "pc" ? "pc" : "console" },
+        payload: { ids: Array.isArray(ids) ? ids : [], requestId, platform: data?.platform,
+          operation: data?.operation === "refresh" ? "refresh" : "read" },
       },
       (response) => {
         const runtimeError = chrome.runtime?.lastError;
@@ -695,6 +698,18 @@ const handlePriceBridgeRequest = async (data) => {
   }
 };
 
+window.addEventListener("message", event => {
+  if (window !== window.top || !isTrustedPageMessageEvent(event)) return;
+  const data = event.data;
+  if (data?.type !== PURCHASE_BRIDGE_REQUEST || data.source !== SOLVER_BRIDGE_SOURCE || !data.requestId) return;
+  chrome.runtime.sendMessage({ type: PURCHASE_BRIDGE_REQUEST, payload: data.payload }, response => {
+    const error = chrome.runtime.lastError;
+    window.postMessage({ type: PURCHASE_BRIDGE_RESPONSE, source: SOLVER_BRIDGE_SOURCE,
+      requestId: data.requestId, ok: !error && Boolean(response?.ok),
+      data: response?.data, error: error ? { message: error.message } : response?.error }, "*");
+  });
+}, true);
+
 const handleFutggPlayersBridgeRequest = async (data) => {
   if (window !== window.top) return;
   const { type, requestId, source, payload } = data || {};
@@ -712,7 +727,7 @@ const handleFutggPlayersBridgeRequest = async (data) => {
         if (runtimeError) {
           postFutggPlayersResponse(requestId, false, null, {
             code: "FUTGG_PLAYERS_BRIDGE_FAILED",
-            message: runtimeError.message || "FUT.GG players bridge failed",
+            message: runtimeError.message || "Player catalogue bridge failed",
           });
           return;
         }
@@ -722,14 +737,14 @@ const handleFutggPlayersBridgeRequest = async (data) => {
         }
         postFutggPlayersResponse(requestId, false, null, response?.error ?? {
           code: "FUTGG_PLAYERS_BRIDGE_FAILED",
-          message: "FUT.GG players bridge failed",
+          message: "Player catalogue bridge failed",
         });
       },
     );
   } catch (error) {
     postFutggPlayersResponse(requestId, false, null, {
       code: "FUTGG_PLAYERS_BRIDGE_FAILED",
-      message: error?.message || "FUT.GG players bridge failed",
+      message: error?.message || "Player catalogue bridge failed",
     });
   }
 };

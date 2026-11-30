@@ -1,0 +1,129 @@
+{
+  "recordedAt": "2026-11-09T19:40:37.355973+00:00",
+  "purpose": "Starting observations only. The runner does not use these as waivers. Rerun after every fix.",
+  "sourceHashes": {
+    "solver/solver.js": "dc788587b49a396126f71da27247bf592d7128b5cf950a0c0d3b7dc750f36c92",
+    "solver/chemistry.js": "56032a535fa5f2f5a150054ef53126e6e3678498cb8522419f4dea9391bcf3c1",
+    "solver/constraint-compiler.js": "ea47c91d960c510667f7dbf56b4724f445d58c5cba0b39740c615313c5a4d656",
+    "solver/exact-planner.js": "a354d815a855a7a9d383fd33b7c4e532ef47c7949ba07b46e0730a7bf7b869c0",
+    "page/ea-data-bridge.js": "7213a20559994e4eeb431ba2fed19871703b68d8c2c2e026abb7fd86e6b5f3e4",
+    "page/futgg-prices.js": "1a4fc0dc269acab417ee92caaa1615e1342035a9cec7d424e744d17490e57fdb"
+  },
+  "quick": {
+    "totals": {
+      "passed": 111,
+      "failed": 20,
+      "skipped": 0,
+      "todo": 0
+    },
+    "groups": [
+      {
+        "group": "reference",
+        "passed": 10,
+        "failed": 0,
+        "failedNames": []
+      },
+      {
+        "group": "feasibility",
+        "passed": 26,
+        "failed": 3,
+        "failedNames": [
+          "feasibility regression | twelve real cards, exactly nine leagues | original",
+          "feasibility regression | twelve real cards, exactly nine leagues | reverse",
+          "feasibility regression | twelve real cards, exactly nine leagues | shuffle 42"
+        ]
+      },
+      {
+        "group": "eligibility",
+        "passed": 10,
+        "failed": 4,
+        "failedNames": [
+          "rarity contract | native flag 0 and label \"Rare\" cannot satisfy both categories",
+          "rarity contract | native flag 0 and label \"Non-rare\" cannot satisfy both categories",
+          "rarity contract | native flag 1 and label \"Common\" cannot satisfy both categories",
+          "normalizer | alternate-position names do not remove the preferred position"
+        ]
+      },
+      {
+        "group": "cost",
+        "passed": 18,
+        "failed": 9,
+        "failedNames": [
+          "cost oracle | generation | real seed 1",
+          "cost oracle | generation | real seed 2",
+          "cost oracle | completion | real seed 2",
+          "cost oracle | completion | real seed 8",
+          "cost oracle | generation | real seed 9",
+          "cost oracle | generation | real seed 11",
+          "cost regression | partial completion retains an optimal plan after reverse",
+          "cost regression | partial completion retains an optimal plan after shuffle 17",
+          "cost regression | partial completion retains an optimal plan after rename item IDs"
+        ]
+      },
+      {
+        "group": "properties",
+        "passed": 29,
+        "failed": 1,
+        "failedNames": [
+          "seeded contract | completion | seed 8 | add expensive alternative"
+        ]
+      },
+      {
+        "group": "selection",
+        "passed": 2,
+        "failed": 3,
+        "failedNames": [
+          "R2 selection acceptance | generation | retain a feasible rating band, not just cheap low cards",
+          "R2 selection acceptance | completion | retain a feasible rating band, not just cheap low cards",
+          "R2 selection acceptance | preserve a complete chemistry structure across positions"
+        ]
+      },
+      {
+        "group": "prices",
+        "passed": 7,
+        "failed": 0,
+        "failedNames": []
+      },
+      {
+        "group": "pipeline",
+        "passed": 9,
+        "failed": 0,
+        "failedNames": []
+      }
+    ]
+  },
+  "full": {
+    "totals": {
+      "passed": 317,
+      "failed": 22,
+      "skipped": 0,
+      "todo": 0
+    },
+    "additionalGroups": [
+      {
+        "group": "catalogue",
+        "passed": 6,
+        "failed": 2,
+        "failedNames": [
+          "chemistry cost regression | same real pool | original",
+          "chemistry cost regression | same real pool | shuffle 42"
+        ]
+      },
+      {
+        "group": "baseline",
+        "passed": 200,
+        "failed": 0,
+        "failedNames": []
+      }
+    ]
+  },
+  "repeatCheck": {
+    "identicalFastFailureNames": true,
+    "sameProductionSources": true
+  },
+  "limits": [
+    "Constructed clubs and SBCs; no signed-in EA acceptance.",
+    "Candidate cap cases include prospective R2 upgrade contracts.",
+    "Cost oracle uses stated purchase friction; chemistry witness is an upper bound, not global-optimum proof."
+  ]
+}

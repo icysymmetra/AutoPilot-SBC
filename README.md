@@ -55,6 +55,67 @@ the Web App at runtime, so it tracks FC27 asset URLs instead of hardcoding them.
 
 ## Basic Usage
 
+### Player prices
+
+Prices are fetched directly by the extension, with no AutopilotSBC server.
+The extension shares console or PC price snapshots across requests, keeps the last
+validated snapshot locally, and rechecks the feed during visible preview use.
+Labels show feed publication age, not the time each player's market was checked.
+Known value is a reference subtotal; missing and stale prices do not become zero.
+
+Owned-card solving works without prices. Concept cost comparisons use eligible
+estimates frozen for that solve. A successful matching-feed check within one minute
+and a feed publication within 30 minutes are AutopilotSBC policies for estimated
+costs and generated buying limits, not guarantees about individual listings.
+
+### Buy concept players
+
+**Check prices** searches without buying. **Buy selected** works without a prior
+check, searches fresh listings and buys matching cards within your maxima.
+It starts with the cheapest eligible listings. After two lost bids at one price,
+it can prefer the next price actually observed under the same maximum.
+Identical cards share one row with the required quantity, estimated
+reference, lowest live price seen and an editable **Max per card**.
+
+The default allowance is **10% above the displayed reference**, rounded down to a
+legal market price. Change the global default in SBC Solver settings or override it
+for the current buyer session. 0% allows purchases at or below the reference.
+Manual maxima take precedence. Live checks never increase this allowance base.
+An unavailable or expired reference needs a live suggestion and explicit approval.
+
+Buy freezes the selected quantities and maxima. Cheaper listings are accepted;
+higher prices require **Buy up to X each** approval. Other selected players can
+finish while these exceptions wait. Listings are observations, not reservations or
+proof of the market floor. Partial availability and purchases remain visible.
+Discovery is bounded to six searches and 30 seconds per card definition. Acquisition
+uses at most six searches and 30 seconds of active time per remaining unit,
+including storage and pacing. First attempts for the selection precede retries.
+Search-limit and time-limit messages mean the run stopped, not that every listing
+under your maximum was exhausted. The deadline prevents new market actions;
+already-sent actions and durable recovery cleanup still need to settle.
+Stop remains available throughout.
+
+Each native search clears the market cache and alternates its legal minimum-bid
+filter between 0 and 150, without imposing a minimum buy-now price. These measures
+do not guarantee that EA's response contains only still-available auctions.
+Refresh failures stop the search. Sold, closed, expired and previously attempted
+auctions are excluded.
+
+The extension saves one-shot purchase permission before each acquisition search,
+removing the storage wait between receiving a listing and dispatching its bid.
+The actual auction and amount bind to that permission during settlement.
+A crash can leave an unresolved permission even if no bid was dispatched.
+An ambiguous response
+shows **Purchase outcome unknown** and blocks replacement purchases, including
+after reopening the buyer. **Check purchase status** reads definitive receipts;
+it cannot infer success from another owned copy or clear an unresolved bid. A
+confirmed purchase stays allocated to its required occurrence through reopening
+and row sorting. Successful SBC submission completes the corresponding demand;
+delayed completion cannot release a newer repeat-cycle purchase. Active confirmed
+allocations and unknown bids are retained until resolved or consumed. A confirmed
+purchase still counts if its move to the club fails. Signed-in market
+transactions require separate acceptance testing before a production release.
+
 ### Solve one challenge
 
 1. Open an SBC challenge.
@@ -87,7 +148,7 @@ the Web App at runtime, so it tracks FC27 asset URLs instead of hardcoding them.
 
 Global defaults live in the **Autopilot** tab in the Web App sidebar. Its Player pool, Card types, and Exclusions pages control the rating range, all seven solver options, base card qualities, and excluded players, leagues and nations.
 
-Changes stay in a draft until **Save Global**. **Discard changes** reloads the saved values. **Reset** restores defaults in the draft, then Save Global applies them. The version chip opens Changelog; Source code and Support live in the project footer.
+Changes stay in a draft until **Save Global**. **Discard changes** reloads the saved values. **Reset** restores defaults in the draft, then Save Global applies them. The version chip opens Changelog, and the Discord button beside it opens the official AutopilotSBC server for help, updates and feedback. Source code and Support live in the project footer.
 
 Challenge, multi, set and sequence settings keep their current entry points and override these global defaults. Solve Squad and Solve Points remain on their challenge screens.
 
@@ -108,7 +169,8 @@ If you want to poke around in the code, these are the main places to start:
 - [manifest.json](manifest.json)  
   extension metadata, permissions, and injected assets
 - [background.js](background.js)  
-  background/service worker logic
+  background service worker: runs the solver directly (squad, points and
+  final squad validation) and owns price snapshots and purchase receipts
 - [content-script.js](content-script.js)  
   bootstraps the extension into the Web App
 - [page/ea-data-bridge.js](page/ea-data-bridge.js)  
@@ -116,7 +178,8 @@ If you want to poke around in the code, these are the main places to start:
 - [page/ea-data-bridge.css](page/ea-data-bridge.css)  
   extension UI stylesheet
 - `solver/`  
-  solver logic, chemistry helpers, worker entry, and GLPK assets
+  requirement compiler, squad and points solvers, chemistry helpers, and the
+  EA-parity squad validator
 - `data/`  
   extension data files such as the built-in changelog
 - `icons/`  
@@ -148,6 +211,8 @@ If you open an issue or PR, it helps a lot if you include:
 Small, focused pull requests are easier to review and safer to merge than large mixed ones.
 
 If you are not sure whether something fits the direction of the project, open the issue anyway. I would rather have people throw ideas out there than hold back because they assume it is out of scope.
+
+For help, updates and feedback, join the [AutopilotSBC Discord](https://discord.gg/mSxRcTqxqk).
 
 If you have been enjoying my work and would like to support what I do, you can find me over on [Ko-fi](https://ko-fi.com/P5P5YOUU7).
 

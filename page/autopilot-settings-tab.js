@@ -20,6 +20,19 @@
     nation:'<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
     squad:'<circle cx="8" cy="8" r="3"/><path d="M2 21v-3a6 6 0 0 1 12 0v3"/>'
   };
+  // Official AutopilotSBC community server. Keep this a never-expiring invite.
+  const DISCORD_INVITE = 'https://discord.gg/mSxRcTqxqk';
+  const discordMark = '<svg class="discord-mark" viewBox="0 0 127.14 96.36" fill="currentColor" aria-hidden="true"><path d="M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.15ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z"/></svg>';
+  // Tab-owned styles, appended after the generated Design 2 stylesheet. The Discord
+  // link is a compact pill beside the version chip; phones show the icon only.
+  const TAB_CSS = `
+.head-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.discord-link{display:inline-flex;align-items:center;gap:7px;margin-top:4px;padding:3px 9px 3px 7px;border:1px solid #5865f266;border-radius:5px;background:#5865f21f;color:#c9cdfb;font-size:11px;font-weight:600;line-height:1.3;white-space:nowrap;text-decoration:none;transition:background .15s,border-color .15s,color .15s}
+.discord-link:hover,.discord-link:focus-visible{background:#5865f2;border-color:#5865f2;color:#fff;text-decoration:none}
+.discord-link:focus-visible{outline:2px solid #c9cdfb;outline-offset:2px}
+.discord-mark{width:15px;height:12px;flex-shrink:0}
+@container (max-width:600px){.discord-link{padding:4px 8px}.discord-text{display:none}}`;
+  const discordLink = () => `<a class="discord-link" href="${DISCORD_INVITE}" target="_blank" rel="noopener noreferrer" aria-label="Join the AutopilotSBC Discord server (opens in a new tab)">${discordMark}<span class="discord-text">Join the Discord</span></a>`;
   const icon = (name, cls='') => `<svg class="icon ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.pilot}</svg>`;
   const button = (label, action, cls='', extra='') => `<button type="button" class="button ${cls}" data-action="${action}" ${extra}>${label}</button>`;
   const qualityKeys = quality => ['common_'+quality,'rare_'+quality];
@@ -33,7 +46,7 @@
     host.className = 'ea-data-autopilot-native-view';
     const shadow = host.attachShadow({mode:'open'});
     const stylesheet = document.createElement('style');
-    stylesheet.textContent = window.AutopilotSettingsCSS;
+    stylesheet.textContent = window.AutopilotSettingsCSS + TAB_CSS;
     const root = document.createElement('div');
     root.className = 'autopilot-settings';
     root.dataset.design = 'guided';
@@ -52,7 +65,7 @@
     const $ = selector => root.querySelector(selector);
     const all = selector => [...root.querySelectorAll(selector)];
     const dirty = () => comparable(saved) !== comparable(state.draft);
-    const fieldKeys = [...api.fields.map(f=>f.key),'ratingRange','allowedCardBuckets',...Object.values(paths)];
+    const fieldKeys = [...new Set([...api.fields.map(f=>f.key),'ratingRange','allowedCardBuckets','conceptPriceAllowancePercent','pointsSurplusValuePercent','conceptSwapMinSaving','preserveValuableCards',...Object.values(paths)])];
     const changeCount = () => fieldKeys.filter(k=>JSON.stringify(saved[k])!==JSON.stringify(state.draft[k])).length;
     const countExcluded = () => Object.values(paths).reduce((sum,path)=>sum+state.draft[path].length,0);
     const controls = window.AutopilotSettingsControls({state,spec,escape,icon});
@@ -94,7 +107,16 @@
       if(disposed)return;
       const scroll = $('.page-scroll')?.scrollTop||0;
       const panel=state.section==='pool'?`<section class="unified-panel"><div class="rating-zone">${controls.rating()}</div><section class="preference-zone"><h2>Available players</h2>${toggles(groups.pool)}</section></section>`:state.section==='cards'?`<section class="unified-panel"><div class="card-zone">${controls.buckets()}</div><section class="preference-zone"><h2>Special cards</h2>${toggles(groups.cards)}</section></section>`:`<section class="unified-panel exclusion-zone">${exclusions()}</section>`;
-      root.innerHTML=`<div class="workspace selected-workspace"><div class="page-scroll"><div class="workspace-head"><div class="head-frame"><div class="head-top"><h1 class="workspace-title"><span>Global settings<span class="heading-period" aria-hidden="true">.</span></span><span class="workspace-subtitle">Choose which players Autopilot can use.</span></h1><button class="version-label" data-action="changelog" aria-label="Changelog, version ${escape(api.version)}" title="Open changelog">${icon('sbc')}<span>v${escape(api.version)}</span>${icon('arrow','version-arrow')}</button></div><div class="head-bar"><nav class="workspace-tabs" role="tablist" aria-label="Settings categories">${[['pool','Player pool'],['cards','Card types'],['exclusions','Exclusions']].map(([key,label])=>`<button role="tab" id="tab-${key}" tabindex="${state.section===key?0:-1}" aria-selected="${state.section===key}" aria-controls="settings-page" data-section="${key}">${label}${key==='exclusions'?`<span class="nav-count">${countExcluded()}</span>`:''}</button>`).join('')}</nav></div><p class="pending-note">${pending?'Settings changed elsewhere. Save to keep your edits, or discard to load the latest.':''}</p></div></div><div class="content-frame"><div id="settings-page" role="tabpanel" aria-labelledby="tab-${state.section}" class="tab-page">${panel}</div><p class="ui-notice" role="status">${escape(notice)}</p><footer class="project-footer"><div class="project-footer-frame"><div class="project-identity"><span class="project-mark">${icon('pilot')}</span><span><strong>AutopilotSBC</strong><small>FC27 SBC Solver \u00b7 v${escape(api.version)}</small></span></div><nav class="project-links" aria-label="Project links"><a class="footer-link" href="https://github.com/just-a-weird-guy/AutoPilot-SBC" target="_blank" rel="noopener noreferrer">${icon('code')}<span>Source code</span></a><a class="footer-link support" href="https://ko-fi.com/P5P5YOUU7" target="_blank" rel="noopener noreferrer">${icon('heart')}<span>Support my work</span></a></nav></div></footer></div></div><footer class="savebar"><div class="selected-save-frame"><div class="save-state" data-save-state aria-live="polite"></div><div class="save-actions"><div class="save-utility">${button('Reset','reset','quiet reset-action')}</div>${button('Discard changes','undo','quiet')}${button('Save Global','save','primary')}</div></div></footer></div>`;
+      root.innerHTML=`<div class="workspace selected-workspace"><div class="page-scroll"><div class="workspace-head"><div class="head-frame"><div class="head-top"><h1 class="workspace-title"><span>Global settings<span class="heading-period" aria-hidden="true">.</span></span><span class="workspace-subtitle">Choose which players Autopilot can use.</span></h1><div class="head-actions">${discordLink()}<button class="version-label" data-action="changelog" aria-label="Changelog, version ${escape(api.version)}" title="Open changelog">${icon('sbc')}<span>v${escape(api.version)}</span>${icon('arrow','version-arrow')}</button></div></div><div class="head-bar"><nav class="workspace-tabs" role="tablist" aria-label="Settings categories">${[['pool','Player pool'],['cards','Card types'],['exclusions','Exclusions']].map(([key,label])=>`<button role="tab" id="tab-${key}" tabindex="${state.section===key?0:-1}" aria-selected="${state.section===key}" aria-controls="settings-page" data-section="${key}">${label}${key==='exclusions'?`<span class="nav-count">${countExcluded()}</span>`:''}</button>`).join('')}</nav></div><p class="pending-note">${pending?'Settings changed elsewhere. Save to keep your edits, or discard to load the latest.':''}</p></div></div><div class="content-frame"><div id="settings-page" role="tabpanel" aria-labelledby="tab-${state.section}" class="tab-page">${panel}</div><p class="ui-notice" role="status">${escape(notice)}</p><footer class="project-footer"><div class="project-footer-frame"><div class="project-identity"><span class="project-mark">${icon('pilot')}</span><span><strong>AutopilotSBC</strong><small>FC27 SBC Solver \u00b7 v${escape(api.version)}</small></span></div><nav class="project-links" aria-label="Project links"><a class="footer-link" href="https://github.com/just-a-weird-guy/AutoPilot-SBC" target="_blank" rel="noopener noreferrer">${icon('code')}<span>Source code</span></a><a class="footer-link support" href="https://ko-fi.com/P5P5YOUU7" target="_blank" rel="noopener noreferrer">${icon('heart')}<span>Support my work</span></a></nav></div></footer></div></div><footer class="savebar"><div class="selected-save-frame"><div class="save-state" data-save-state aria-live="polite"></div><div class="save-actions"><div class="save-utility">${button('Reset','reset','quiet reset-action')}</div>${button('Discard changes','undo','quiet')}${button('Save Global','save','primary')}</div></div></footer></div>`;
+      const cardPanel=$('.card-zone')?.parentElement;
+      if(cardPanel){
+        const buyer=document.createElement('section');buyer.className='preference-zone';
+        buyer.innerHTML=`<h2>Concept buying</h2><label class="setting-row"><span class="setting-copy"><span class="setting-name">Price allowance</span><span class="setting-summary">Buy at or below the displayed reference plus this percentage. Manual maxima take precedence. Use 0 for no extra allowance.</span></span><input type="number" min="0" max="100" step="1" value="${state.draft.conceptPriceAllowancePercent??10}" data-concept-global-allowance aria-label="Global concept price allowance percent" style="width:76px"></label><label class="setting-row"><span class="setting-copy"><span class="setting-name">Protect valuable cards</span><span class="setting-summary">Off: fewest coins; your own cards are used first, least valuable first. On: cards worth more than cheap replacements are kept, and buying is preferred when it saves enough coins in card value.</span></span><input type="checkbox" ${state.draft.preserveValuableCards===true?'checked':''} data-concept-preserve-cards aria-label="Protect valuable cards"></label><label class="setting-row" data-concept-swap-row ${state.draft.preserveValuableCards===true?'':'hidden'}><span class="setting-copy"><span class="setting-name">Minimum saving to buy instead</span><span class="setting-summary">Only replace your own cards with bought ones when it saves at least this many coins in card value. Use 0 to never swap a ready squad. Default 5,000.</span></span><input type="number" min="0" max="10000000" step="500" value="${state.draft.conceptSwapMinSaving??5000}" data-concept-swap-saving aria-label="Minimum coin saving to buy instead" style="width:96px"></label>`;
+        cardPanel.append(buyer);
+        const points=document.createElement('section');points.className='preference-zone';
+        points.innerHTML=`<h2>Points SBCs</h2><label class="setting-row"><span class="setting-copy"><span class="setting-name">Surplus card value</span><span class="setting-summary">How much an untradeable card at the market's minimum price (golds 81 and below, bronze, silver) is worth when choosing what to spend, as a share of that price. Lower spends them sooner. Default 50.</span></span><input type="number" min="0" max="100" step="5" value="${state.draft.pointsSurplusValuePercent??50}" data-points-surplus aria-label="Surplus card value percent" style="width:76px"></label>`;
+        cardPanel.append(points);
+      }
       $('.page-scroll').scrollTop=scroll;
       update();
     }
@@ -122,7 +144,7 @@
       all('[data-action="save"],[data-action="undo"]').forEach(b=>b.disabled=busy||loading||(!dirty()&&!pending));
       all('[data-action="clear-exclusions"],[data-remove]').forEach(b=>b.disabled=busy||loading||(!b.dataset.remove&&!state.draft[paths[state.exclusionType]].length));
       $('[data-action="reset"]').disabled=busy||loading;
-      all('[data-key],[data-rating-preset],[data-rating-handle],[data-exclusion]').forEach(input=>input.disabled=busy||loading);
+      all('[data-key],[data-rating-preset],[data-rating-handle],[data-exclusion],[data-concept-global-allowance],[data-points-surplus],[data-concept-swap-saving],[data-concept-preserve-cards]').forEach(input=>input.disabled=busy||loading);
       const count=$('.nav-count');if(count)count.textContent=countExcluded();
       all('[data-exclusion-tab]').forEach(b=>b.querySelector('span').textContent=state.draft[paths[b.dataset.exclusionTab]].length);
     }
@@ -195,6 +217,10 @@
     });
     on(root,'change',event=>{
       const input=event.target;if(busy||loading)return;
+      if(input.hasAttribute('data-concept-preserve-cards')){state.draft.preserveValuableCards=input.checked;const row=root.querySelector('[data-concept-swap-row]');if(row)row.hidden=!input.checked;}
+      if(input.hasAttribute('data-concept-swap-saving'))state.draft.conceptSwapMinSaving=Number.isFinite(input.valueAsNumber)?Math.max(0,Math.min(10000000,Math.round(input.valueAsNumber))):5000;
+      if(input.hasAttribute('data-points-surplus'))state.draft.pointsSurplusValuePercent=Number.isFinite(input.valueAsNumber)?Math.max(0,Math.min(100,Math.round(input.valueAsNumber))):50;
+      if(input.hasAttribute('data-concept-global-allowance'))state.draft.conceptPriceAllowancePercent=Number.isFinite(input.valueAsNumber)?Math.max(0,Math.min(100,Math.round(input.valueAsNumber))):10;
       if(input.dataset.key)state.draft[input.dataset.key]=input.checked;
       if(input.dataset.quality){const keys=new Set(state.draft.allowedCardBuckets);qualityKeys(input.dataset.quality).forEach(k=>input.checked?keys.add(k):keys.delete(k));if(!keys.size){input.checked=true;return;}state.draft.allowedCardBuckets=[...keys];}
       if(input.dataset.exclusion){const values=new Set(state.draft[paths[input.dataset.type]].map(String));input.checked?values.add(input.dataset.exclusion):values.delete(input.dataset.exclusion);state.draft[paths[input.dataset.type]]=[...values];refreshRows();const match=all('[data-exclusion]').find(i=>i.dataset.exclusion===input.dataset.exclusion);match?.focus({preventScroll:true});}

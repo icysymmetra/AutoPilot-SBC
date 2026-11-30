@@ -38,7 +38,7 @@ test('EA locked items survive rating refinement when occupied-slot preservation 
   assert.ok(result.solutions[0].includes(1), 'EA locked card cannot be replaced by a cheaper player');
 });
 
-test('rerunning the actual local packager removes obsolete destination files', () => {
+test('local packaging preserves earlier artifacts and creates a clean labeled build', () => {
   const temporary = mkdtempSync(join(tmpdir(), 'autopilot-package-review-'));
   try {
     mkdirSync(join(temporary, 'scripts'));
@@ -46,14 +46,19 @@ test('rerunning the actual local packager removes obsolete destination files', (
     for (const file of ['manifest.json', 'background.js', 'content-script.js']) cpSync(file, join(temporary, file));
     cpSync('scripts/package-extension.py', join(temporary, 'scripts/package-extension.py'));
     const python = process.env.PYTHON || 'python';
-    const run = () => execFileSync(python, [join(temporary, 'scripts/package-extension.py')], { encoding: 'utf8' });
+    const run = (...args) => execFileSync(python, [join(temporary, 'scripts/package-extension.py'), ...args], { encoding: 'utf8', stdio: 'pipe' });
     run();
     const version = JSON.parse(readFileSync(join(temporary, 'manifest.json'))).version;
     const obsolete = join(temporary, 'artifacts', `autopilotsbc-fc27-${version}`, 'page/obsolete.js');
     writeFileSync(obsolete, 'obsolete runtime module');
-    run();
-    assert.equal(existsSync(obsolete), false);
-    const archive = join(temporary, 'artifacts', `AutopilotSBC-FC27-${version}.zip`);
+    const originalArchive = join(temporary, 'artifacts', `AutopilotSBC-FC27-${version}.zip`);
+    const originalBytes = readFileSync(originalArchive);
+    assert.throws(() => run(), /already exists/);
+    assert.equal(existsSync(obsolete), true, 'Earlier unpacked artifacts are preserved');
+    assert.deepEqual(readFileSync(originalArchive), originalBytes, 'Earlier ZIP is preserved');
+    run('--label', 'review');
+    assert.equal(existsSync(join(temporary, 'artifacts', `autopilotsbc-fc27-${version}-review`, 'page/obsolete.js')), false);
+    const archive = join(temporary, 'artifacts', `AutopilotSBC-FC27-${version}-review.zip`);
     const files = JSON.parse(execFileSync(python, ['-c', 'import json,sys,zipfile;print(json.dumps(zipfile.ZipFile(sys.argv[1]).namelist()))', archive], { encoding: 'utf8' }));
     assert.ok(!files.includes('page/obsolete.js'));
     assert.ok(files.includes('manifest.json') && files.includes('solver/concept-players.js'));

@@ -53,15 +53,16 @@ jobs:
              page/autopilot-settings-controls.js \
              page/autopilot-settings-tab.js \
              page/autopilot-settings.css \
-             page/futgg-prices.js dist/page/
+             page/futgg-prices.js \
+             page/futgg-catalogue.js \
+             page/concept-purchase-journal.js dist/page/
           cp solver/solver.js \
+             solver/cost-policy.js \
              solver/chemistry.js \
              solver/constraint-compiler.js \
              solver/concept-players.js \
-             solver/points-solver.js \
-             solver/worker.js \
-             solver/glpk.js \
-             solver/glpk.wasm dist/solver/
+             solver/exact-planner.js \
+             solver/points-solver.js dist/solver/
           cp data/changelog.json dist/data/
           cp icons/*.png dist/icons/
 

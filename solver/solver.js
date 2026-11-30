@@ -1,4 +1,5 @@
 import { compileConstraintSet } from "./constraint-compiler.js";
+import { exactPlayerCost, planCostBreakdown, PURCHASE_FRICTION } from "./cost-policy.js";
 import {
   computeBestChemistryAssignment,
   normalizeSlotsForChemistry,
@@ -6,7 +7,10 @@ import {
 import {
   getConceptUsageMetrics,
   isConceptPlayer,
+  getPlayerIdentityKey,
+  resolvePlayerIdentities,
 } from "./concept-players.js";
+import { planCheapestSquad, planConstrainedSquad, planPositionedSquad } from "./exact-planner.js";
 
 const ROUND_DECIMALS = 2;
 const ROUND_THRESHOLD = 0.96;
@@ -140,7 +144,28 @@ const FILTER_PRIORITY = [
   "first_owner_players_count",
   "player_tradability",
   "player_exact_ovr",
+  "player_min_ovr",
+  "player_max_ovr",
+  "legend_count",
+  "player_combined",
 ];
+
+// EA's legend check (UTItemEntity.isLegend).
+const LEGENDS_LEAGUE_ID = 2118;
+const LEGENDS_CLUB_ID = 112658;
+const isLegendPlayer = (player) =>
+  toNumber(player?.leagueId) === LEGENDS_LEAGUE_ID ||
+  toNumber(player?.teamId) === LEGENDS_CLUB_ID;
+
+// EA reads `item.tradable`; concepts become tradable transfer-market cards
+// once purchased, so they count as tradable for ownership requirements.
+const isPlayerTradable = (player) => {
+  if (typeof player?.tradable === "boolean") return player.tradable;
+  if (isConceptPlayer(player)) return true;
+  if (typeof player?.isTradeable === "boolean") return player.isTradeable;
+  if (typeof player?.isUntradeable === "boolean") return !player.isUntradeable;
+  return null;
+};
 
 const toNumber = (value) => {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -245,10 +270,10 @@ const isTotwOrTotsPlayer = (player) =>
   isTotwPlayer(player) || isTotsPlayer(player);
 
 const isRareBasePlayer = (player) => {
-  const rarity = normalizeString(player?.rarityName);
-  if (rarity?.includes("rare")) return true;
   const rarityId = toNumber(player?.rarityId);
-  return rarityId != null ? rarityId >= 1 : false;
+  if (rarityId != null) return rarityId === 1;
+  const rarity = normalizeString(player?.rarityName);
+  return rarity === "rare";
 };
 
 const getBaseCardBucket = (player) => {
@@ -268,12 +293,6 @@ const extractValues = (value) => {
     return Object.values(value).flatMap(extractValues);
   }
   return [value];
-};
-
-const normalizeValueItem = (value) => {
-  const numeric = toNumber(value);
-  if (numeric != null) return numeric;
-  return normalizeString(value);
 };
 
 const normalizeRequirementType = (rule) => {
@@ -440,34 +459,30 @@ const buildQualityGatePredicate = (rule) => {
   return null;
 };
 
+// Bronze/Silver/Gold as EA's web app prints them in its languages. Only a fallback for a rule that
+// carries no count; whole words only, so "Or" never matches inside "jogadores".
+const PLAYER_LEVEL_TIER_WORDS = [
+  "bronze", "silver", "gold", // en, fr/pt (bronze), de (bronze, gold)
+  "silber", "argent", "or", "bronzo", "argento", "oro", "bronce", "plata", "prata", "ouro",
+  "brons", "zilver", "goud", "brąz", "brązowy", "srebro", "srebrny", "złoto", "złoty",
+  "bronz", "gümüş", "altın", "bronzová", "stříbro", "stříbrná", "zlato", "zlatá",
+  "sølv", "guld", "silver", "бронза", "серебро", "золото", "ブロンズ", "シルバー", "ゴールド",
+  "브론즈", "실버", "골드", "铜", "银", "金", "برونزي", "فضي", "ذهبي",
+];
+const PLAYER_LEVEL_TIER_PATTERN = new RegExp(
+  `(?:^|[^\\p{L}])(?:${PLAYER_LEVEL_TIER_WORDS.join("|")})(?:$|[^\\p{L}])`, "u");
+
 const isPlayerLevelQuotaRule = (rule) => {
   if (!rule || rule.type !== "player_level") return false;
+  // EA states the meaning in the count, in every language: -1 applies the level to every player
+  // (a gate, "Player Level: Min. Silver"); a positive count asks for that many players of exactly
+  // that level (a quota, "Min. 5 Players: Silver" / "Min. 5 Spieler: Silber"). The label words are
+  // only a fallback when no count is present.
   const label = normalizeString(rule?.raw?.label || rule?.label);
-  if (!label) return false;
-  if (label.includes("player level") || label.includes("player quality")) {
-    return false;
-  }
-  return (
-    label.includes("bronze") ||
-    label.includes("silver") ||
-    label.includes("gold")
-  );
-};
-
-const deriveValuesFromLabel = (rule, fallback = []) => {
-  if (fallback.length) return fallback;
-  const label = normalizeString(rule?.label || rule?.raw?.label);
-  if (!label) return fallback;
-  if (rule?.type === "player_quality") {
-    if (label.includes("gold")) return ["gold"];
-    if (label.includes("silver")) return ["silver"];
-    if (label.includes("bronze")) return ["bronze"];
-  }
-  if (rule?.type === "player_rarity" || rule?.type === "player_rarity_group") {
-    if (label.includes("rare")) return ["rare"];
-    if (label.includes("common")) return ["common"];
-  }
-  return fallback;
+  if (label && (label.includes("player level") || label.includes("player quality"))) return false;
+  const count = toNumber(rule?.raw?.count ?? rule?.count);
+  if (count != null && Number.isFinite(count)) return count > 0;
+  return Boolean(label) && PLAYER_LEVEL_TIER_PATTERN.test(label);
 };
 
 const normalizePlayers = (players) => {
@@ -517,7 +532,8 @@ const normalizePlayers = (players) => {
       concept: Boolean(item.concept || isConcept),
     });
   }
-  return normalized;
+  const identities = resolvePlayerIdentities(normalized);
+  return normalized.map(player => ({ ...player, solverIdentityKey: identities.get(player) }));
 };
 
 const collectLockedPlayerIdsFromSlots = (slots) => {
@@ -540,6 +556,36 @@ const collectLockedPlayerIdsFromSlots = (slots) => {
   return lockedIds;
 };
 
+// Slot items the solver must keep in place: EA-locked/brick/non-editable
+// slots, plus valid occupied slots when the page preserves them on apply.
+const isMandatorySlot = (slot, preserveOccupiedSlots) =>
+  (preserveOccupiedSlots && slot?.isValid === true) ||
+  slot?.isBrick === true ||
+  slot?.isLocked === true ||
+  slot?.isEditable === false;
+
+const getSlotItemId = (slot) => {
+  const item = slot?.item ?? null;
+  if (!item || typeof item !== "object") return null;
+  const concept =
+    typeof item.isConcept === "function" ? item.isConcept() : Boolean(item?.concept);
+  if (concept) return null;
+  const id = item?.id ?? null;
+  if (id == null) return null;
+  const key = String(id);
+  return key && key !== "0" ? key : null;
+};
+
+const collectMandatorySlotPlayerIds = (slots, preserveOccupiedSlots) => {
+  const ids = new Set();
+  for (const slot of Array.isArray(slots) ? slots : []) {
+    if (!isMandatorySlot(slot, preserveOccupiedSlots)) continue;
+    const id = getSlotItemId(slot);
+    if (id) ids.add(id);
+  }
+  return ids;
+};
+
 const roundTo = (value, decimals) => {
   if (!Number.isFinite(value)) return 0;
   const factor = Math.pow(10, decimals);
@@ -557,34 +603,6 @@ const computeAverage = (ratings) => {
   return total / n;
 };
 
-const computeAdjustedAverage = (ratings) => {
-  const list = Array.isArray(ratings) ? ratings : [];
-  const n = list.length;
-  if (!n) return 0;
-  let sum = 0;
-  for (let i = 0; i < n; i += 1) {
-    sum += list[i];
-  }
-  const avg = sum / n;
-  let adjustedSum = 0;
-  for (let i = 0; i < n; i += 1) {
-    const rating = list[i];
-    adjustedSum += rating <= avg ? rating : 2 * rating - avg;
-  }
-  return adjustedSum / n;
-};
-
-const computeSquadRating = (ratings) => {
-  if (!ratings.length) return 0;
-  const adjustedAverage = computeAdjustedAverage(ratings);
-  const roundedAverage = roundTo(adjustedAverage, ROUND_DECIMALS);
-  const decimal = roundedAverage - Math.floor(roundedAverage);
-  const scaledDecimal = roundTo(decimal * 100, 2);
-  const base = Math.floor(roundedAverage);
-  if (scaledDecimal >= ROUND_THRESHOLD * 100) return base + 1;
-  return base;
-};
-
 export const buildSolverContext = ({
   players = [],
   requirementsNormalized = [],
@@ -596,6 +614,9 @@ export const buildSolverContext = ({
   optimize = {},
   requiredPlayers = null,
   squadSlots = null,
+  eligibilityOperation = null,
+  exactPlannerConceptPool = [],
+  solverCoverage = null,
 } = {}) => {
   const normalizedFilters = {
     ...(filters && typeof filters === "object" ? filters : {}),
@@ -623,10 +644,16 @@ export const buildSolverContext = ({
       player?.hasStorageDuplicate === true || player?.hasClubDuplicate === true,
   );
   const lockedSlotPlayerIds = collectLockedPlayerIdsFromSlots(squadSlots);
+  const mandatorySlotPlayerIds = collectMandatorySlotPlayerIds(
+    squadSlots,
+    normalizedFilters.preserveOccupiedSlots,
+  );
+  // A mandatory slot item stays in the squad regardless of exclusions; dropping
+  // it from the pool would silently "forget" the lock.
   const excludedIds = new Set(
     (normalizedFilters?.excludedPlayerIds ?? [])
       .map((value) => (value == null ? null : String(value)))
-      .filter(Boolean),
+      .filter((value) => value && !mandatorySlotPlayerIds.has(value)),
   );
   const isUnassignedBypass = (player) =>
     normalizedFilters.useUnassigned &&
@@ -658,7 +685,9 @@ export const buildSolverContext = ({
   }
   if (normalizedFilters.onlyUntradeables) {
     normalizedPlayers = normalizedPlayers.filter(
-      (player) => isUnassignedBypass(player) || player.isUntradeable,
+      // Owned-card protection only; purchasable concepts are a separate policy.
+      (player) =>
+        isUnassignedBypass(player) || player.isUntradeable || isConceptPlayer(player),
     );
   }
   if (normalizedFilters.onlyDuplicates) {
@@ -719,6 +748,8 @@ export const buildSolverContext = ({
   }
   return {
     players: normalizedPlayers,
+    exactPlannerConceptPool,
+    solverCoverage,
     requirementsNormalized,
     requirementFlags: getRequirementFlags(
       requirementsNormalized,
@@ -729,6 +760,10 @@ export const buildSolverContext = ({
     requiredPlayers: toNumber(requiredPlayers),
     squadSlots: Array.isArray(squadSlots) ? squadSlots : null,
     filters: normalizedFilters,
+    eligibilityOperation: resolveEligibilityOperation({
+      eligibilityOperation,
+      requirementsNormalized,
+    }),
   };
 };
 
@@ -787,6 +822,13 @@ const normalizeRules = (
         count: constraint.count ?? null,
         target: constraint.target ?? null,
         values: Array.isArray(constraint.values) ? constraint.values : [],
+        components: Array.isArray(constraint.components)
+          ? constraint.components.map((component) => ({
+              type: component.type,
+              op: component.op,
+              values: Array.isArray(component.values) ? component.values : [],
+            }))
+          : null,
         raw: rawRule,
       };
       // Validity checks run these predicates many times during rating/chemistry optimization.
@@ -869,6 +911,9 @@ const getRuleCount = (rule, squadSize) => {
     const numeric = rule.values.map(toNumber).filter((v) => v != null);
     if (numeric.length) return numeric[0];
   }
+  // An explicit zero is a real quota ("max 0 players from X"), unlike the
+  // -1 sentinel or a missing count.
+  if (count === 0 && (rule.op === "max" || rule.op === "exact")) return 0;
   return null;
 };
 
@@ -1238,10 +1283,13 @@ const buildPredicate = (rule) => {
     const numericValues = values.map(toNumber).filter((v) => v != null);
     const textValues = values.map(normalizeString).filter(Boolean);
     const hint = getRarityHint(rule);
+    if (type === "player_rarity_group" && numericValues.length) {
+      return player => Array.isArray(player?.groups) && numericValues.some(id => player.groups.some(group => Number(group) === id));
+    }
     return (player) => {
       if (type === "player_rarity_or_totw") {
         const name = normalizeString(player.rarityName);
-        const rareMatch = !player.isSpecial && ((player.rarityId != null ? player.rarityId >= 1 : false) || (name ? name.includes("rare") : false));
+        const rareMatch = !player.isSpecial && (player.rarityId != null ? Number(player.rarityId) === 1 : name === "rare");
         return rareMatch || isTotwPlayer(player);
       }
       const name = normalizeString(player.rarityName);
@@ -1257,20 +1305,15 @@ const buildPredicate = (rule) => {
         // EA treats "Rare" as the base rare/common flag, not "any special card".
         // Special items (TOTW, promos, etc.) should not satisfy generic "Rare: Min X" constraints.
         // This preserves specials and prevents false-positive eligibility when EA excludes specials.
-        const isRare =
-          numericMatch ||
-          (player.rarityId != null ? player.rarityId >= 1 : false) ||
-          (name ? name.includes("rare") : false) ||
-          textMatch;
+        const isRare = player.rarityId != null
+          ? Number(player.rarityId) === 1
+          : name === "rare";
         return isRare && !player.isSpecial;
       }
       if (hint === "common") {
-        return (
-          numericMatch ||
-          (player.rarityId != null ? player.rarityId === 0 : false) ||
-          (name ? name.includes("common") : false) ||
-          textMatch
-        );
+        return player.rarityId != null
+          ? Number(player.rarityId) === 0
+          : name === "common" || name === "non-rare" || name === "non rare";
       }
       if (numericMatch || textMatch) return true;
       return false;
@@ -1306,27 +1349,44 @@ const buildPredicate = (rule) => {
     return (player) => ids.includes(player.teamId);
   }
   if (type === "first_owner_players_count") {
+    // EA counts `item.owners === 1`; a concept is bought second-hand.
     return (player) => {
+      if (isConceptPlayer(player)) return false;
       const owners = toNumber(player.owners);
-      if (owners != null) return owners <= 1;
-      return Boolean(player.isFirstOwner);
+      if (owners != null) return owners === 1;
+      return player.isFirstOwner === true;
     };
   }
+  if (type === "legend_count") {
+    return (player) => isLegendPlayer(player);
+  }
+  if (type === "player_combined") {
+    const components = Array.isArray(rule?.components) ? rule.components : [];
+    if (components.length < 2) return null;
+    const predicates = components.map((component) =>
+      buildPredicate({
+        ...component,
+        values: Array.isArray(component?.values) ? component.values : [],
+      }),
+    );
+    if (predicates.some((predicate) => typeof predicate !== "function")) {
+      return null;
+    }
+    return (player) => predicates.every((predicate) => predicate(player));
+  }
   if (type === "player_tradability") {
+    // EA encoding (UTSBCEligibilityDTO / isRequirementMet): value 0 counts
+    // tradable cards and value 1 counts untradeable cards.
     const normalized = values.map(normalizeString).filter(Boolean);
     const numeric = values.map(toNumber).filter((v) => v != null);
+    let wantTradable = null;
+    if (numeric.length) wantTradable = numeric[0] === 0;
+    else if (normalized.some((value) => value.includes("untrade"))) wantTradable = false;
+    else if (normalized.some((value) => value.includes("trade"))) wantTradable = true;
+    if (wantTradable == null) return null;
     return (player) => {
-      if (numeric.length) {
-        if (numeric.includes(1)) return Boolean(player.isTradeable);
-        if (numeric.includes(0)) return !player.isTradeable;
-      }
-      if (normalized.some((value) => value.includes("untrade"))) {
-        return !player.isTradeable;
-      }
-      if (normalized.some((value) => value.includes("trade"))) {
-        return Boolean(player.isTradeable);
-      }
-      return false;
+      const tradable = isPlayerTradable(player);
+      return tradable != null && tradable === wantTradable;
     };
   }
   if (type === "player_exact_ovr") {
@@ -1366,27 +1426,12 @@ const countByAttr = (squad, attr) => {
 const countMatching = (squad, predicate) =>
   squad.reduce((total, player) => (predicate(player) ? total + 1 : total), 0);
 
-const getAvailablePlayers = (players, squad) => {
-  const used = new Set(squad.map((player) => player.id));
-  return players.filter((player) => !used.has(player.id));
-};
-
 const pickLowestRated = (players, lockedIds) => {
   let best = null;
   for (const player of players) {
     if (!player) continue;
     if (lockedIds?.has(player.id)) continue;
     if (!best || player.rating < best.rating) best = player;
-  }
-  return best;
-};
-
-const pickHighestRated = (players, lockedIds) => {
-  let best = null;
-  for (const player of players) {
-    if (!player) continue;
-    if (lockedIds?.has(player.id)) continue;
-    if (!best || player.rating > best.rating) best = player;
   }
   return best;
 };
@@ -1879,7 +1924,11 @@ const PREFILL_PREFERENCE_TYPES = new Set([
   "player_tradability",
   "first_owner_players_count",
   "player_exact_ovr",
+  "player_min_ovr",
+  "player_max_ovr",
   "player_inform",
+  "legend_count",
+  "player_combined",
 ]);
 
 const buildPrefillPreferencePredicates = (rules, squad, squadSize) => {
@@ -2164,10 +2213,24 @@ const rebuildLockedIdsFromSquad = (squad, lockedIds) => {
   return lockedIds;
 };
 
-const applyMinMaxFilters = (pool, rules) => {
+// A rating rule is a squad-wide pool gate only when it has no count (legacy
+// encoding) or its count covers the whole squad. Counted rules such as
+// "min 1 player 85+" are quotas and must not remove other candidates.
+const isSquadWideOvrRule = (rule, squadSize) => {
+  const required = getRuleCount(rule, squadSize);
+  if (required == null) return true;
+  return (
+    (rule.op === "min" || rule.op === "exact") &&
+    squadSize != null &&
+    required >= squadSize
+  );
+};
+
+const applyMinMaxFilters = (pool, rules, squadSize = null) => {
   let min = null;
   let max = null;
   for (const rule of rules) {
+    if (!isSquadWideOvrRule(rule, squadSize)) continue;
     if (rule.type === "player_min_ovr") {
       const value = toNumber(rule.values[0]);
       if (value != null) min = min == null ? value : Math.max(min, value);
@@ -2592,7 +2655,7 @@ const getSquadRoundedAdjustedAverage = (players) =>
 const getAdjustedAverageThresholdForRating = (targetRating) => {
   const target = toNumber(targetRating);
   if (target == null) return null;
-  // computeSquadRating bumps base+1 when decimal >= ROUND_THRESHOLD (e.g. 0.96 => rating 85 at 84.96).
+  // getSquadRating bumps base+1 when decimal >= ROUND_THRESHOLD (e.g. 0.96 => rating 85 at 84.96).
   return target - (1 - ROUND_THRESHOLD);
 };
 
@@ -3140,18 +3203,10 @@ const buildSupplyMaps = (pool) => ({
 
 const getPlayerMarketPrice = (player) => {
   if (!player || typeof player !== "object") return null;
-  const candidates = [
-    player.marketPrice,
-    player.price,
-    player.priceMeta?.price,
-    player.futggPrice,
-    player.buyNowPrice,
-  ];
-  for (const value of candidates) {
-    const price = toNumber(value);
-    if (price != null) return price;
-  }
-  return null;
+  // The page normalizes and freezes this explicit cost for the current solve.
+  // Legacy scalars and auction prices cannot restore an ineligible quote.
+  const price = toNumber(player.solverMarketCost);
+  return price != null && price > 0 ? price : null;
 };
 
 const compareConceptPricePriority = (a, b) => {
@@ -3193,7 +3248,8 @@ const getSolvedSquadValueMetrics = (
   const ratingExcess =
     target != null ? Math.max(0, squadRating - target) : 0;
   const tradableCount = list.reduce(
-    (count, player) => (!player?.isUntradeable ? count + 1 : count),
+    (count, player) =>
+      !isConceptPlayer(player) && isPlayerTradable(player) !== false ? count + 1 : count,
     0,
   );
   const storageUsage = getStorageUsageMetrics(list);
@@ -3383,16 +3439,31 @@ const getSolvedSquadValueMetrics = (
   };
 };
 
+// Acquisition objective: spend the fewest new coins.
+// 1. A squad from owned cards beats any squad that needs purchases.
+// 2. Between purchase plans, unbuyable (extinct) and unpriced concepts come
+//    first: an unknown price is never treated as free or as "cheapest".
+// 3. Fully priced plans compare their total estimated cost, then the number
+//    of purchases. Partially priced plans fall back to fewer purchases.
 const isSolvedSquadValueBetter = (candidate, current) => {
   if (!candidate || !current) return false;
-  if (candidate.conceptCount !== current.conceptCount)
-    return candidate.conceptCount < current.conceptCount;
-  if (candidate.conceptPriceExtinctCount !== current.conceptPriceExtinctCount)
-    return candidate.conceptPriceExtinctCount < current.conceptPriceExtinctCount;
-  if (candidate.conceptPriceMissingCount !== current.conceptPriceMissingCount)
-    return candidate.conceptPriceMissingCount < current.conceptPriceMissingCount;
-  if (candidate.conceptPriceTotal !== current.conceptPriceTotal)
-    return candidate.conceptPriceTotal < current.conceptPriceTotal;
+  const candidateOwnedOnly = candidate.conceptCount === 0;
+  const currentOwnedOnly = current.conceptCount === 0;
+  if (candidateOwnedOnly !== currentOwnedOnly) return candidateOwnedOnly;
+  if (!candidateOwnedOnly) {
+    if (candidate.conceptPriceExtinctCount !== current.conceptPriceExtinctCount)
+      return candidate.conceptPriceExtinctCount < current.conceptPriceExtinctCount;
+    if (candidate.conceptPriceMissingCount !== current.conceptPriceMissingCount)
+      return candidate.conceptPriceMissingCount < current.conceptPriceMissingCount;
+    const fullyPriced =
+      candidate.conceptPriceMissingCount === 0 && current.conceptPriceMissingCount === 0;
+    if (fullyPriced && candidate.conceptPriceTotal !== current.conceptPriceTotal)
+      return candidate.conceptPriceTotal < current.conceptPriceTotal;
+    if (candidate.conceptCount !== current.conceptCount)
+      return candidate.conceptCount < current.conceptCount;
+    if (candidate.conceptPriceTotal !== current.conceptPriceTotal)
+      return candidate.conceptPriceTotal < current.conceptPriceTotal;
+  }
   if (candidate.ratingExcess !== current.ratingExcess)
     return candidate.ratingExcess < current.ratingExcess;
   if (candidate.excessInformCount !== current.excessInformCount)
@@ -5566,7 +5637,7 @@ const optimizeSquadForPreservation = (
 };
 
 const getDefinitionKey = (player) =>
-  player?.definitionId ?? player?.defId ?? player?.id ?? null;
+  getPlayerIdentityKey(player);
 
 const getDuplicateDefinitionKeys = (squad, squadSize = null) => {
   const n = Math.min(
@@ -6089,6 +6160,15 @@ const reduceUniqueAttrCount = (
   return countByAttr(working, attr).size <= max;
 };
 
+const SQUAD_COMPOSITION_TYPES = new Set([
+  "nation_count",
+  "league_count",
+  "club_count",
+  "same_nation_count",
+  "same_league_count",
+  "same_club_count",
+]);
+
 const evaluateRule = (rule, squad, squadSize, evalCtx) => {
   if (!rule) return null;
   const required = getRuleCount(rule, squadSize);
@@ -6111,7 +6191,7 @@ const evaluateRule = (rule, squad, squadSize, evalCtx) => {
     return null;
   }
   if (rule.type === "team_rating") {
-    if (required == null) return null;
+    if (required == null) return rule.raw;
     const rating = getSquadRating(squad);
     if (rule.op === "max" && rating > required) return rule.raw;
     if (rule.op === "exact" && rating !== required) return rule.raw;
@@ -6120,7 +6200,7 @@ const evaluateRule = (rule, squad, squadSize, evalCtx) => {
   }
   if (rule.type === "chemistry_points") {
     if (!evalCtx?.checkChemistry) return null;
-    if (required == null) return null;
+    if (required == null) return rule.raw;
     const totalChem = toNumber(evalCtx?.chemistry?.totalChem);
     if (totalChem == null) return rule.raw;
     if (totalChem < required) return rule.raw;
@@ -6128,11 +6208,14 @@ const evaluateRule = (rule, squad, squadSize, evalCtx) => {
   }
   if (rule.type === "all_players_chemistry_points") {
     if (!evalCtx?.checkChemistry) return null;
-    if (required == null) return null;
+    if (required == null) return rule.raw;
     const minChem = toNumber(evalCtx?.chemistry?.minChem);
     if (minChem == null) return rule.raw;
     if (minChem < required) return rule.raw;
     return null;
+  }
+  if (SQUAD_COMPOSITION_TYPES.has(rule.type) && required == null) {
+    return rule.raw;
   }
   if (rule.type === "nation_count") {
     const count = countByAttr(squad, "nationId").size;
@@ -6194,17 +6277,37 @@ const evaluateRule = (rule, squad, squadSize, evalCtx) => {
     rule.type === "player_min_ovr" ||
     rule.type === "player_max_ovr" ||
     rule.type === "player_exact_ovr" ||
-    rule.type === "player_inform"
+    rule.type === "player_inform" ||
+    rule.type === "legend_count" ||
+    rule.type === "player_combined"
   ) {
     const predicate = rule.predicate || buildPredicate(rule);
-    if (!predicate || required == null) return null;
+    // A recognised rule without an evaluable predicate cannot be proven met.
+    if (!predicate) return rule.raw;
+    if (required == null) {
+      // Rating rules without a count are squad-wide gates.
+      if (
+        rule.type === "player_min_ovr" ||
+        rule.type === "player_max_ovr" ||
+        rule.type === "player_exact_ovr"
+      ) {
+        return (squad || []).every((player) => predicate(player))
+          ? null
+          : rule.raw;
+      }
+      // EA compares a -1/absent count with GREATER scope as trivially met
+      // (n <= r). Any other scope cannot be met without a target.
+      return rule.op === "min" ? null : rule.raw;
+    }
+    if (!["min", "max", "exact"].includes(rule.op)) return rule.raw;
     const count = countMatching(squad, predicate);
     if (rule.op === "min" && count < required) return rule.raw;
     if (rule.op === "max" && count > required) return rule.raw;
     if (rule.op === "exact" && count !== required) return rule.raw;
     return null;
   }
-  return null;
+  // Unknown rule types are never assumed to be satisfied.
+  return rule.raw;
 };
 
 const computeChemistryEval = (squad, slots, squadSize) => {
@@ -7157,10 +7260,7 @@ const serializeCountsMap = (counts, limit = 12) =>
 
 const isRareNonSpecialPlayer = (player) => {
   if (!player || player.isSpecial) return false;
-  const rarity = normalizeString(player?.rarityName);
-  if (rarity?.includes("rare")) return true;
-  const rarityId = toNumber(player?.rarityId);
-  return rarityId != null ? rarityId >= 1 : false;
+  return isRareBasePlayer(player);
 };
 
 const isStorageLinkedPlayer = (player) => getStoragePreferenceScore(player) > 0;
@@ -8844,7 +8944,9 @@ const createHighChemSpreadClusterSeed = ({
   if (chemistryTarget < 31 || minLeagues < 4 || minClubs < 5) return null;
   if (sameNationMax != null && sameNationMax > 4) return null;
 
-  const slotList = normalizeSlotsForChemistry(context?.squadSlots || [], squadSize);
+  const slotList = normalizeSlotsForChemistry(context?.squadSlots || [], squadSize, {
+    preserveOccupiedSlots: toBooleanSetting(context?.filters?.preserveOccupiedSlots, false),
+  });
   if (slotList.length < squadSize) return null;
   const slotPositions = new Set(
     slotList
@@ -9515,18 +9617,6 @@ const generateRescueSeeds = (
   return { tier1: dedupeSeeds(tier1), tier3: dedupeSeeds(tier3) };
 };
 
-const compareSolverResult = (validSquad, solverResult) => ({
-  chemistryDelta:
-    (toNumber(computeChemistryEval(validSquad || [], [], validSquad?.length ?? 0)?.totalChem) ?? 0) -
-    (toNumber(solverResult?.stats?.chemistry?.totalChem) ?? 0),
-  ratingDelta:
-    (toNumber(getSquadRating(validSquad || [])) ?? 0) -
-    (toNumber(solverResult?.stats?.squadRating) ?? 0),
-  validSnapshot: buildCompositionSnapshot(validSquad || []),
-  solverSnapshot: solverResult?.compositionSnapshot ?? null,
-  failingRequirements: solverResult?.failingRequirements ?? [],
-});
-
 const summarizeScopeSettings = (filters = {}) => ({
   ratingMin: toNumber(filters?.ratingMin) ?? null,
   ratingMax: toNumber(filters?.ratingMax) ?? null,
@@ -9669,6 +9759,11 @@ const summarizeScopeFailingRequirement = (entry) => ({
   label: entry?.label ?? entry?.raw?.label ?? null,
   required: entry?.required ?? entry?.target ?? entry?.count ?? null,
   actual: entry?.actual ?? entry?.current ?? entry?.value ?? null,
+  // The rule's own ids (rarity 3 is TOTW), so concept search can tell a
+  // TOTW requirement from a plain rare one without reading the label.
+  ruleValues: extractValues(entry?.value ?? entry?.values)
+    .map(toNumber)
+    .filter((value) => value != null),
 });
 
 const buildScopeWeakSlots = (squad, slots, chemistry, squadSize) => {
@@ -9977,6 +10072,10 @@ const getScopeQualityFromRequirement = (entry) => {
     entry?.value,
     entry?.label,
   ];
+  for (const value of getRuleValues(entry)) {
+    const quality = normalizeQualityValue(value);
+    if (Object.prototype.hasOwnProperty.call(QUALITY_ORDER, quality)) return quality;
+  }
   for (const candidate of candidates) {
     const normalized = normalizeString(String(candidate ?? ""));
     if (normalized.includes("bronze")) return "bronze";
@@ -10050,20 +10149,24 @@ const buildScopeSearchHints = ({
 
   const ratingTarget = toNumber(signature?.ratingTarget);
   const squadRating = toNumber(stats?.squadRating);
-  if (ratingTarget != null && squadRating != null && squadRating < ratingTarget) {
+  // A club too thin to field a squad still has a rating to reach.
+  const ratingShort =
+    ratingTarget != null &&
+    (squadRating != null ? squadRating < ratingTarget : !stats?.solved);
+  if (ratingShort) {
     const requiredAxes = signature?.hasInformRequirement
       ? ["player_totw_or_tots"]
       : [];
     hints.push({
       reason: "rating_shortfall",
+      // Cheap squads are mostly cards just under the target plus a few above.
       ratingBand: {
-        min: Math.max(0, ratingTarget),
-        max: Math.min(99, Math.max(ratingTarget + 3, squadRating + 5)),
+        min: Math.max(0, ratingTarget - 3),
+        max: Math.min(99, ratingTarget + 3),
       },
       requiredAxes,
-      blockedBySettings: blockersForHint(requiredAxes, {
-        includeSpecialBlockers: !requiredAxes.length,
-      }),
+      // Base cards reach a rating fine; excluding specials must not block them.
+      blockedBySettings: blockersForHint(requiredAxes),
     });
   }
 
@@ -10269,7 +10372,9 @@ const buildScopeAnalysis = ({
   const hasGoldRule = (rules || []).some((rule) => {
     const type = normalizeRequirementType(rule);
     const label = normalizeString(rule?.label || rule?.raw?.label);
-    return type === "player_level" && label?.includes("gold");
+    if (type !== "player_level") return false;
+    const values = normalizeQualityValues(getRuleValues(rule).length ? getRuleValues(rule) : getRuleValues(rule?.raw));
+    return values.length ? values.includes("gold") : Boolean(label?.includes("gold"));
   });
   if (
     hasGoldRule &&
@@ -10724,6 +10829,7 @@ const runPipeline = (inputContext, seed = null, phaseConfig = null) => {
   let squad = [];
   const lockedIds = new Set();
   const preservedSeedIds = new Set();
+  const missingMandatorySlotIds = [];
 
   // Build player-by-id lookup from normalized pool for slot resolution and special fallback.
   const playerById = new Map(
@@ -10775,7 +10881,10 @@ const runPipeline = (inputContext, seed = null, phaseConfig = null) => {
     if (!hasItem || concept) continue;
     if (!idKey || idKey === "0") continue;
     const player = playerById.get(idKey);
-    if (!player) continue;
+    if (!player) {
+      missingMandatorySlotIds.push(idKey);
+      continue;
+    }
     squad.push(player);
     lockedIds.add(player.id);
     preservedSeedIds.add(player.id);
@@ -11053,6 +11162,8 @@ const runPipeline = (inputContext, seed = null, phaseConfig = null) => {
     for (const rule of rulesForType) {
       if (hardFilteredRules.has(rule)) continue;
       const required = getRuleCount(rule, squadSize);
+      // Zero max/exact quotas are enforced by predicateCaps during fill.
+      if (required === 0 && (rule.op === "max" || rule.op === "exact")) continue;
       if (required == null || required <= 0) {
         ignoredRequirements.push(rule.raw);
         debugPush?.({
@@ -11228,6 +11339,7 @@ const runPipeline = (inputContext, seed = null, phaseConfig = null) => {
       (rule) =>
         rule.type === "player_min_ovr" || rule.type === "player_max_ovr",
     ),
+    squadSize,
   );
   pool = minMax.filtered;
   debugPush?.({
@@ -11530,6 +11642,7 @@ const runPipeline = (inputContext, seed = null, phaseConfig = null) => {
     ? normalizeSlotsForChemistry(
         context?.squadSlots,
         toNumber(context?.requiredPlayers) ?? squadSize,
+        { preserveOccupiedSlots },
       )
     : [];
 
@@ -11752,6 +11865,14 @@ const runPipeline = (inputContext, seed = null, phaseConfig = null) => {
         failing.push({ type: "locked_player", value: id,
           label: `Preserved player ${id} is missing from the squad` });
       }
+    }
+    for (const id of missingMandatorySlotIds) {
+      failing.push({ type: "locked_player", value: id,
+        label: `Locked player ${id} is not available to the solver` });
+    }
+    if (chemistryRequired && currentChemistry?.lockViolation) {
+      failing.push({ type: "locked_slot", value: currentChemistry.lockViolation,
+        label: "A locked player cannot keep its slot in this arrangement" });
     }
     return failing;
   };
@@ -12438,7 +12559,7 @@ const runPipeline = (inputContext, seed = null, phaseConfig = null) => {
   };
 };
 
-export const solveSquad = (context) => {
+const solveSquadConjunctive = (context) => {
   const baseContext = context && typeof context === "object" ? context : {};
   const players = Array.isArray(baseContext?.players) ? baseContext.players : [];
 
@@ -12456,6 +12577,9 @@ export const solveSquad = (context) => {
   );
   if (compiledConstraints.unsupportedRules.length) {
     throw new Error("Unsupported SBC requirements: " + compiledConstraints.unsupportedRules.map(rule => rule.keyName ?? rule.label ?? rule.key ?? "unknown").join(", "));
+  }
+  if (compiledConstraints.malformedRules?.length) {
+    throw new Error("Incomplete SBC requirement data: " + compiledConstraints.malformedRules.map(rule => rule.label ?? rule.keyName ?? rule.key ?? "unknown").join(", ") + ". Reopen the challenge and try again.");
   }
   if (!players.length) {
     return runPipeline(baseContext, null, null);
@@ -12582,7 +12706,8 @@ export const solveSquad = (context) => {
       attempts: [],
     },
   };
-  const deadlineAt = Date.now() + restartTimeBudgetMs;
+  const globalDeadlineAt = toNumber(baseContext?.optimize?.globalDeadlineAt) ?? Infinity;
+  const deadlineAt = Math.min(globalDeadlineAt, Date.now() + restartTimeBudgetMs);
   let activeDeadlineAt = deadlineAt;
   let bestResult = null;
   let bestSolvedSeedKey = null;
@@ -12597,11 +12722,19 @@ export const solveSquad = (context) => {
     }
   };
 
+  const solvedPlayerById = new Map(normalizedPlayers.map(player => [String(player.id), player]));
+  const hasPricedConceptSolution = (result) => {
+    const ids = result?.solutions?.[0] ?? [];
+    const squad = ids.filter(id => id != null).map(id => solvedPlayerById.get(String(id)));
+    return squad.length === squadSize && squad.every(Boolean) && squad.some(isConceptPlayer) && squadPlanCost(squad) != null;
+  };
   const shouldKeepSearchingSolved = (result) =>
     Boolean(
       result?.stats?.solved &&
         ((noRatingConservation.enabled &&
           !baseContext?.optimize?.disableNoRatingConservationRetries &&
+          !(baseContext?.optimize?.disableNoRatingConservationRetries !== false &&
+            baseContext?.filters?.preserveValuableCards !== true && hasPricedConceptSolution(result)) &&
           isNoRatingSolvedResultWasteful(result, noRatingConservation)) ||
           (lowRatingConservation.enabled &&
             !baseContext?.optimize?.disableLowRatingConservationRetries &&
@@ -12631,7 +12764,12 @@ export const solveSquad = (context) => {
     const finalSquadSize = toNumber(result?.stats?.squadSize) ?? squadSize;
     const slotsForChemistry = Array.isArray(result?._scopeSlotsForChemistry)
       ? result._scopeSlotsForChemistry
-      : normalizeSlotsForChemistry(baseContext?.squadSlots, finalSquadSize);
+      : normalizeSlotsForChemistry(baseContext?.squadSlots, finalSquadSize, {
+          preserveOccupiedSlots: toBooleanSetting(
+            baseContext?.filters?.preserveOccupiedSlots,
+            false,
+          ),
+        });
     const slotSolution = Array.isArray(result?.solutionSlots)
       ? result.solutionSlots[0]
       : null;
@@ -12870,7 +13008,7 @@ export const solveSquad = (context) => {
   );
   if (baselineAfterConservation) return baselineAfterConservation;
   if (fallbackTimeBudgetMs > 0) {
-    activeDeadlineAt = Math.max(deadlineAt, Date.now() + fallbackTimeBudgetMs);
+    activeDeadlineAt = Math.min(globalDeadlineAt, Math.max(deadlineAt, Date.now() + fallbackTimeBudgetMs));
   }
   if (Date.now() >= activeDeadlineAt) {
     return attachOrchestrationSummary(
@@ -12992,4 +13130,756 @@ export const solveSquad = (context) => {
     restartTimeBudgetMs,
     Date.now() >= activeDeadlineAt,
   );
+};
+
+// ---------------------------------------------------------------------------
+// Challenge-level AND/OR (UTSBCChallengeEntity.meetsRequirements).
+// EA requires a full squad, then evaluates eligibility requirements with OR
+// when `eligibilityOperation` is OR and AND otherwise.
+
+export function resolveEligibilityOperation(source = {}) {
+  const read = (value) => {
+    const text = value == null ? "" : String(value).trim().toUpperCase();
+    return text === "OR" || text === "AND" ? text : null;
+  };
+  const direct = read(source?.eligibilityOperation);
+  if (direct) return direct;
+  for (const rule of Array.isArray(source?.requirementsNormalized)
+    ? source.requirementsNormalized
+    : []) {
+    const stamped = read(rule?.eligibilityOperation);
+    if (stamped) return stamped;
+  }
+  return "AND";
+}
+
+// The extension's synthetic squad-size rule (key -1) is structural, never an
+// OR alternative. A real EA player-count requirement remains an alternative.
+const isStructuralRequirement = (rule) =>
+  rule != null && toNumber(rule.key) === -1;
+
+const splitRequirementAlternatives = (requirementsNormalized) => {
+  const structural = [];
+  const alternatives = new Map();
+  (Array.isArray(requirementsNormalized) ? requirementsNormalized : []).forEach(
+    (rule, index) => {
+      if (!rule) return;
+      if (isStructuralRequirement(rule)) {
+        structural.push(rule);
+        return;
+      }
+      const key =
+        rule.requirementIndex != null
+          ? `r:${rule.requirementIndex}`
+          : rule.groupId != null
+            ? `g:${rule.groupId}`
+            : `i:${index}`;
+      if (!alternatives.has(key)) alternatives.set(key, []);
+      alternatives.get(key).push(rule);
+    },
+  );
+  return { structural, alternatives: Array.from(alternatives.values()) };
+};
+
+const isAlternativeResultBetter = (candidate, current) => {
+  if (!current) return true;
+  const solvedA = Boolean(candidate?.stats?.solved);
+  const solvedB = Boolean(current?.stats?.solved);
+  if (solvedA !== solvedB) return solvedA;
+  if (solvedA) {
+    const valueA = candidate?.stats?.solvedValue ?? null;
+    const valueB = current?.stats?.solvedValue ?? null;
+    if (valueA && valueB) return isSolvedSquadValueBetter(valueA, valueB);
+    return false;
+  }
+  const failA = candidate?.failingRequirements?.length ?? Infinity;
+  const failB = current?.failingRequirements?.length ?? Infinity;
+  return failA < failB;
+};
+
+const solveSquadHeuristic = (context) => {
+  const baseContext = context && typeof context === "object" ? context : {};
+  const operation = resolveEligibilityOperation(baseContext);
+  if (operation !== "OR") return solveSquadConjunctive(baseContext);
+  const { structural, alternatives } = splitRequirementAlternatives(
+    baseContext.requirementsNormalized,
+  );
+  const conjunctive = () =>
+    solveSquadConjunctive({ ...baseContext, eligibilityOperation: "AND" });
+  if (alternatives.length <= 1) return conjunctive();
+  const usable = alternatives.filter((rules) => {
+    const one = compileConstraintSet(rules, {});
+    return !one.unsupportedRules.length && !one.malformedRules.length;
+  });
+  // With no evaluable alternative, raise the normal unsupported/malformed error.
+  if (!usable.length) return conjunctive();
+  const explicitBudget = toNumber(baseContext?.optimize?.restartTimeBudgetMs);
+  const perAlternativeBudget = Math.max(
+    1000,
+    Math.floor((explicitBudget ?? DEFAULT_RESTART_TIME_BUDGET_MS) / usable.length),
+  );
+  let best = null;
+  let bestIndex = -1;
+  const attempts = [];
+  alternatives.forEach((rules, index) => {
+    if (!usable.includes(rules)) {
+      attempts.push({ index, skipped: "unsupported" });
+      return;
+    }
+    const result = solveSquadConjunctive({
+      ...baseContext,
+      eligibilityOperation: "AND",
+      requirementsNormalized: [...structural, ...rules],
+      requirementFlags: null,
+      optimize: {
+        ...(baseContext.optimize || {}),
+        restartTimeBudgetMs: perAlternativeBudget,
+      },
+    });
+    attempts.push({
+      index,
+      solved: Boolean(result?.stats?.solved),
+      conceptCount: result?.stats?.conceptCount ?? null,
+    });
+    if (isAlternativeResultBetter(result, best)) {
+      best = result;
+      bestIndex = index;
+    }
+  });
+  return {
+    ...best,
+    stats: {
+      ...(best.stats || {}),
+      eligibilityOperation: "OR",
+      eligibilityAlternative: bestIndex,
+      eligibilityAlternatives: attempts,
+    },
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Exact purchase plan. When concepts are in the pool and the challenge is a
+// team rating plus "at least k matching" quotas, the cheapest squad (concept
+// coins plus the value of owned cards consumed) is found exactly and rebuilt
+// through the normal pipeline, which assigns slots and re-validates it.
+
+const EXACT_PLAN_QUOTA_TYPES = new Set([
+  "nation_id", "player_geo_region", "league_id", "club_id", "player_level",
+  "player_quality", "player_rarity", "player_rarity_group", "player_tots",
+  "player_totw_or_tots", "player_rarity_or_totw", "player_tradability",
+  "player_min_ovr", "player_max_ovr", "player_exact_ovr", "player_inform",
+]);
+// A purchase costs time and listing risk beyond its price, so a card is only
+// bought over an owned one when that saves more than this.
+const EXACT_PLAN_PURCHASE_FRICTION = PURCHASE_FRICTION;
+const EXACT_PLAN_BUDGET_MS = 1500;
+
+const buildExactPlanSpec = (context) => {
+  if (resolveEligibilityOperation(context) === "OR") return null;
+  const preserve = toBooleanSetting(context?.filters?.preserveOccupiedSlots, false);
+  if (collectMandatorySlotPlayerIds(context?.squadSlots, preserve).size) return null;
+  const fallbackSquadSize = toNumber(context?.requiredPlayers) ?? DEFAULT_SQUAD_SIZE;
+  const compiled = compileConstraintSet(context?.requirementsNormalized || [], { fallbackSquadSize });
+  if (compiled.unsupportedRules.length || compiled.malformedRules?.length) return null;
+  const rules = normalizeRules(
+    context?.requirementsNormalized || [],
+    context?.requirementFlags || getRequirementFlags(context?.requirementsNormalized || []),
+    null,
+    compiled,
+  );
+  const squadSize = getSquadSize(rules, fallbackSquadSize);
+  const quotas = [];
+  const gates = [];
+  let ratingTarget = null;
+  for (const rule of rules) {
+    if (rule.type === "players_in_squad") continue;
+    if (rule.type === "team_rating") {
+      if (rule.op === "max" || rule.op === "exact") return null;
+      const target = getRuleCount(rule, squadSize);
+      if (target == null) return null;
+      ratingTarget = Math.max(ratingTarget ?? 0, target);
+      continue;
+    }
+    if (!EXACT_PLAN_QUOTA_TYPES.has(rule.type)) return null;
+    const required = getRuleCount(rule, squadSize);
+    const isQualityRule = rule.type === "player_quality" || rule.type === "player_level";
+    // "Exactly Gold" and similar apply to every player: a filter, not a quota.
+    const squadWideQuality =
+      isQualityRule &&
+      !isPlayerLevelQuotaRule(rule) &&
+      (required == null || required >= squadSize || toNumber(rule.count) === -1);
+    if (squadWideQuality) {
+      const gate = rule.gatePredicate || buildQualityGatePredicate(rule);
+      if (!gate) return null;
+      gates.push(gate);
+      continue;
+    }
+    const predicate = rule.predicate || buildPredicate(rule);
+    if (!predicate) return null;
+    if (required == null) {
+      if (rule.type === "player_min_ovr" || rule.type === "player_max_ovr" || rule.type === "player_exact_ovr") {
+        gates.push(predicate);
+        continue;
+      }
+      if (rule.op === "min") continue;
+      return null;
+    }
+    if (rule.op !== "min") return null;
+    quotas.push({ predicate, min: required });
+  }
+  return { squadSize, ratingTarget, quotas, gates };
+};
+
+const exactPlanCost = exactPlayerCost;
+
+// Uses the same compiler, predicates and lock rules as the actual planner.
+// The exact input signature avoids a second page-side eligibility heuristic.
+export const classifySolverContext = (context = {}) => {
+  const prepared = buildSolverContext(context);
+  const fingerprint = JSON.stringify({ requirements: prepared.requirementsNormalized ?? [],
+    flags: prepared.requirementFlags, required: prepared.requiredPlayers, operation: prepared.eligibilityOperation,
+    preserve: prepared.filters.preserveOccupiedSlots, slots: (prepared.squadSlots ?? []).map((slot, index) => ({
+      index: slot?.slotIndex ?? slot?.index ?? index, position: slot?.positionName ?? slot?.position,
+      locked: slot?.isLocked, editable: slot?.isEditable, brick: slot?.isBrick, valid: slot?.isValid,
+      id: slot?.item?.id, concept: slot?.item?.concept ?? slot?.item?.isConcept })) });
+  let spec;
+  try { spec = buildExactPlanSpec(prepared); } catch {}
+  const quotaSpace = spec?.quotas.reduce((space, q) => space * (Math.min(spec.squadSize, Math.ceil(q.min)) + 1), 1) ?? null;
+  return { v: 1, family: spec && quotaSpace <= 4096 ? 'rating_quota' : 'bounded',
+    reason: !spec ? 'unsupported_requirements' : quotaSpace > 4096 ? 'unsupported_quota_space' : null,
+    squadSize: spec?.squadSize ?? prepared.requiredPlayers ?? DEFAULT_SQUAD_SIZE,
+    ratingTarget: spec?.ratingTarget ?? null, quotaCount: spec?.quotas.length ?? 0, gateCount: spec?.gates.length ?? 0,
+    quotaSpace, fingerprint };
+};
+
+const squadPlanCost = (players) => {
+  let total = 0;
+  for (const player of players) {
+    const cost = exactPlanCost(player);
+    if (cost == null) return null;
+    total += cost;
+  }
+  return total;
+};
+
+const readResultSquad = (result, byId) => {
+  const ids = result?.solutions?.[0];
+  if (!Array.isArray(ids)) return null;
+  const squad = ids.filter((id) => id != null).map((id) => byId.get(String(id)));
+  return squad.every(Boolean) ? squad : null;
+};
+
+// Feasibility search without the 22-card limit of the exact enumeration, for the completion
+// fallback only: cheapest-first depth-first search with the planner's pruning (canComplete) and its
+// final evaluator (accepts), stopped at the deadline. It proves nothing about cost.
+const searchFeasibleConstrainedSquad = ({ players, squadSize, accepts, canComplete, mandatoryIds, deadlineAt }) => {
+  const entries = players.map(player => ({ player, cost: exactPlanCost(player) }))
+    .filter(entry => Number.isFinite(entry.cost) && entry.cost >= 0)
+    .sort((a, b) => a.cost - b.cost || b.player.rating - a.player.rating ||
+      String(a.player.definitionId ?? a.player.id).localeCompare(String(b.player.definitionId ?? b.player.id)));
+  const fixed = entries.filter(entry => mandatoryIds.has(String(entry.player.id))).map(entry => entry.player);
+  if (fixed.length !== mandatoryIds.size || fixed.length > squadSize) return null;
+  const available = entries.filter(entry => !mandatoryIds.has(String(entry.player.id))).map(entry => entry.player);
+  const chosen = fixed.slice(), used = new Set(chosen.map(getPlayerIdentityKey));
+  if (used.size !== chosen.length) return null;
+  let found = null, timedOut = false, visited = 0;
+  const visit = (start) => {
+    if (found || timedOut) return;
+    if ((++visited & 63) === 0 && Date.now() >= deadlineAt) { timedOut = true; return; }
+    const left = squadSize - chosen.length;
+    if (!left) { if (accepts(chosen)) found = chosen.slice(); return; }
+    if (available.length - start < left || !canComplete(chosen, available.slice(start), left)) return;
+    for (let i = start; i <= available.length - left && !found && !timedOut; i += 1) {
+      const key = getPlayerIdentityKey(available[i]);
+      if (used.has(key)) continue;
+      used.add(key); chosen.push(available[i]);
+      visit(i + 1);
+      chosen.pop(); used.delete(key);
+    }
+  };
+  visit(0);
+  return found ? { players: found, cost: squadPlanCost(found), timedOut, visited, method: "completion_search" } : { players: null, timedOut, visited };
+};
+
+const searchConstrainedConceptPlan = (context, pool, upperBound, deadlineAt, incumbent = null, { completion = false } = {}) => {
+  const compiled = compileConstraintSet(context.requirementsNormalized || [], {
+    fallbackSquadSize: context.requiredPlayers ?? DEFAULT_SQUAD_SIZE,
+  });
+  if (compiled.unsupportedRules.length || compiled.malformedRules?.length) return null;
+  const rules = normalizeRules(context.requirementsNormalized, context.requirementFlags, null, compiled);
+  const squadSize = getSquadSize(rules, context.requiredPlayers ?? DEFAULT_SQUAD_SIZE);
+  const preserve = toBooleanSetting(context.filters?.preserveOccupiedSlots, false);
+  const mandatoryIds = collectMandatorySlotPlayerIds(context.squadSlots, preserve);
+  const slots = normalizeSlotsForChemistry(context.squadSlots, squadSize, { preserveOccupiedSlots: preserve });
+  const chemRequired = rules.some(r => r.type === "chemistry_points" || r.type === "all_players_chemistry_points");
+  const structural = rules.filter(r => isStructuralRequirement(r.raw));
+  const other = rules.filter(r => !isStructuralRequirement(r.raw));
+  const operation = resolveEligibilityOperation(context);
+  const accepts = squad => {
+    if (structural.some(r => evaluateRule(r, squad, squadSize, { checkChemistry: false }))) return false;
+    const nonChem = other.filter(r => r.type !== "chemistry_points" && r.type !== "all_players_chemistry_points");
+    if (operation !== "OR" && nonChem.some(r => evaluateRule(r, squad, squadSize, { checkChemistry: false }))) return false;
+    const chemistry = chemRequired && slots.length >= squadSize ? computeChemistryEval(squad, slots, squadSize) : null;
+    const evalCtx = { checkChemistry: chemRequired, chemistry };
+    return operation === "OR" && other.length
+      ? other.some(r => !evaluateRule(r, squad, squadSize, evalCtx))
+      : other.every(r => !evaluateRule(r, squad, squadSize, evalCtx));
+  };
+  // Safe all-player gates reduce real clubs before deciding whether complete
+  // enumeration is affordable. Never push an OR alternative into a hard gate.
+  if (operation !== "OR") for (const rule of other) {
+    const required = getRuleCount(rule, squadSize);
+    const predicate = rule.predicate || buildPredicate(rule);
+    if (predicate && ((rule.op === "min" || rule.op === "exact") && required >= squadSize ||
+      required == null && (rule.type === "player_quality" || rule.type === "player_level"))) pool = pool.filter(predicate);
+  }
+  const canComplete = (squad, remaining, left) => {
+    if (operation === "OR") return true;
+    for (const rule of other) {
+      const target = getRuleCount(rule, squadSize);
+      if (target == null) continue;
+      const min = rule.op !== "max" ? target : 0;
+      const max = rule.op !== "min" ? target : Infinity;
+      const attr = rule.type === "nation_count" ? "nationId" : rule.type === "league_count" ? "leagueId" : rule.type === "club_count" ? "teamId" : null;
+      if (attr) {
+        const keys = new Set(squad.map(p => p[attr]).filter(v => v != null));
+        const extra = new Set(remaining.map(p => p[attr]).filter(v => v != null && !keys.has(v)));
+        if (keys.size > max || keys.size + Math.min(left, extra.size) < min) return false;
+      } else if (rule.type === "team_rating") {
+        const ratings = remaining.slice().sort((a, b) => b.rating - a.rating);
+        if (getSquadRating([...squad, ...ratings.slice(0, left)]) < min ||
+          getSquadRating([...squad, ...ratings.slice(-left)]) > max) return false;
+      } else {
+        const predicate = rule.predicate || buildPredicate(rule);
+        if (!predicate) continue;
+        const have = squad.filter(predicate).length;
+        if (have > max || have + Math.min(left, remaining.filter(predicate).length) < min) return false;
+      }
+    }
+    return true;
+  };
+  if (pool.length <= 22) return planConstrainedSquad({ players: pool, squadSize, costOf: exactPlanCost,
+    accepts, canComplete, mandatoryIds, upperBound, deadlineAt });
+  // Large clubs also get a bounded replacement search. Build several working
+  // sets from the incumbent plus requirement/diversity supplies; enumerate
+  // those sets without pretending the reduced search proves global optimality.
+  let best = null, bound = upperBound, attempts = 0;
+  const ordered = pool.slice().sort((a, b) => (exactPlanCost(a) ?? Infinity) - (exactPlanCost(b) ?? Infinity) ||
+    b.rating - a.rating || String(a.definitionId ?? a.id).localeCompare(String(b.definitionId ?? b.id)));
+  const explore = candidates => {
+    if (Date.now() >= deadlineAt) return;
+    const plan = planConstrainedSquad({ players: candidates, squadSize, costOf: exactPlanCost,
+      accepts, canComplete, mandatoryIds, upperBound: bound, deadlineAt: Math.min(deadlineAt, Date.now() + 160) });
+    attempts += 1;
+    if (plan?.players) { best = { ...plan, method: "working_sets" }; bound = plan.cost; }
+  };
+  if (!chemRequired) {
+    const supply = new Map();
+    const add = player => { if (supply.size < 22) supply.set(String(player.id), player); };
+    for (const player of pool) if (mandatoryIds.has(String(player.id))) add(player);
+    for (const [type, attr] of [["nation_count", "nationId"], ["league_count", "leagueId"], ["club_count", "teamId"]]) {
+      if (!other.some(r => r.type === type)) continue;
+      const seen = new Set();
+      for (const player of ordered) {
+        if (seen.has(player[attr])) continue;
+        add(player); seen.add(player[attr]);
+        if (seen.size >= squadSize + 1) break;
+      }
+    }
+    for (const rule of other) {
+      const test = rule.predicate || buildPredicate(rule), count = getRuleCount(rule, squadSize);
+      if (!test || count == null || rule.op === "max") continue;
+      let taken = 0;
+      for (const player of ordered) if (test(player)) { add(player); if (++taken >= Math.min(squadSize, count + 2)) break; }
+    }
+    for (const player of ordered) add(player);
+    explore([...supply.values()]);
+    const seed = best?.players ?? incumbent;
+    if (seed?.length === squadSize) for (let offset = 0; offset < Math.min(60, ordered.length); offset += 11) {
+      const working = new Map(seed.map(p => [String(p.id), p]));
+      for (const player of ordered.slice(offset)) { if (working.size >= 22) break; working.set(String(player.id), player); }
+      explore([...working.values()]);
+    }
+    if (!best && completion && Date.now() < deadlineAt) {
+      const found = searchFeasibleConstrainedSquad({ players: pool, squadSize, accepts, canComplete, mandatoryIds, deadlineAt });
+      attempts += 1;
+      if (found?.players) best = found;
+    }
+    return best ? { ...best, attempts } : null;
+  }
+  if (slots.length !== squadSize) return null;
+  const sameCaps = operation === "OR" ? [] : other.filter(r =>
+    ["same_club_count", "same_league_count", "same_nation_count"].includes(r.type) && ["max", "exact"].includes(r.op));
+  const canExtend = squad => sameCaps.every(rule => {
+    const attr = rule.type === "same_club_count" ? "teamId" : rule.type === "same_league_count" ? "leagueId" : "nationId";
+    const cap = getRuleCount(rule, squadSize), counts = new Map();
+    for (const player of squad) {
+      const key = player[attr]; if (key == null) continue;
+      const count = (counts.get(key) ?? 0) + 1; counts.set(key, count);
+      if (count > cap) return false;
+    }
+    return true;
+  });
+  const structures = [];
+  for (const attr of ["leagueId", "nationId", "teamId"]) {
+    const groups = new Map();
+    for (const player of pool) {
+      const key = player[attr]; if (key == null) continue;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(player);
+    }
+    for (const group of groups.values()) {
+      if (group.length < squadSize || [...mandatoryIds].some(id => !group.some(p => String(p.id) === id))) continue;
+      const costs = group.map(exactPlanCost).filter(Number.isFinite).sort((a, b) => a - b);
+      const lowerBound = costs.slice(0, squadSize).reduce((a, b) => a + b, 0);
+      if (costs.length >= squadSize && lowerBound < upperBound) structures.push({ group, lowerBound });
+    }
+  }
+  structures.sort((a, b) => a.lowerBound - b.lowerBound || b.group.length - a.group.length);
+  for (const { group, lowerBound } of structures) {
+    if (Date.now() >= deadlineAt || lowerBound >= bound) continue;
+    // Per-block budgets prevent one infeasible league from starving the rest.
+    const plan = planPositionedSquad({ players: group, positions: slots.map(s => s.positionName),
+      costOf: exactPlanCost, accepts, canExtend, mandatoryIds, upperBound: bound,
+      deadlineAt: Math.min(deadlineAt, Date.now() + 120) });
+    attempts += 1;
+    if (plan?.players) { best = plan; bound = plan.cost; }
+  }
+  // Mixed blocks can satisfy chemistry without a whole league/nation. Keep a
+  // final unrestricted positional attempt under the same remaining budget.
+  if (Date.now() < deadlineAt) {
+    const plan = planPositionedSquad({ players: pool, positions: slots.map(s => s.positionName), costOf: exactPlanCost,
+      accepts, canExtend, mandatoryIds, upperBound: bound, deadlineAt });
+    attempts += 1;
+    if (plan?.players) best = plan;
+  }
+  return best ? { ...best, method: "linked_blocks_and_positions", attempts } : null;
+};
+
+// Completeness fallback. The constructive search is heuristic and can finish without a squad
+// when a tight distinct count ("exactly 5 leagues") forces a non-obvious combination. When
+// nothing else enumerated the pool (the concept planner below only runs with concepts), the same
+// constrained planner searches the user-filtered pool: exhaustively up to 22 cards, by bounded
+// working sets beyond. A plan only counts once the normal pipeline rebuilds and validates it.
+const SOLVE_COMPLETION_BUDGET_MS = 1500;
+const completeUnsolvedSquad = (context, result, globalDeadlineAt) => {
+  if (result?.stats?.solved || result?.stats?.exactPlanner?.used) return result;
+  // The concept planner already enumerated small pools exhaustively; larger ones it only sampled.
+  const planner = result?.stats?.exactPlanner;
+  if (planner?.attempted && planner.skipped !== "rebuild_budget_reserved" && !(planner.plannerPlayerCount > 22)) return result;
+  const startedAt = Date.now();
+  const deadlineAt = Math.min(globalDeadlineAt - 1000, startedAt + SOLVE_COMPLETION_BUDGET_MS);
+  if (startedAt >= deadlineAt || !result || typeof result !== "object") return result;
+  const pool = buildSolverContext(context).players;
+  const note = extra => ({ attempted: true, poolSize: pool.length,
+    method: pool.length <= 22 ? "complete_enumeration" : "working_sets", ...extra, ms: Date.now() - startedAt });
+  let plan = null;
+  try {
+    plan = searchConstrainedConceptPlan(context, pool, Infinity, deadlineAt, null, { completion: true });
+  } catch (error) {
+    result.stats = { ...(result.stats || {}), completion: note({ error: String(error?.message ?? error) }) };
+    return result;
+  }
+  if (!plan?.players) {
+    result.stats = { ...(result.stats || {}), completion: note({ found: false, timedOut: Boolean(plan?.timedOut) }) };
+    return result;
+  }
+  const rebuilt = solveSquadHeuristic({ ...context, players: plan.players,
+    optimize: { ...(context?.optimize || {}), restartTimeBudgetMs: 1500 } });
+  if (!rebuilt?.solutions?.length || !rebuilt?.stats?.solved) {
+    result.stats = { ...(result.stats || {}), completion: note({ found: true, rejected: "rebuild_failed" }) };
+    return result;
+  }
+  rebuilt.stats = { ...rebuilt.stats, completion: note({ found: true, used: true }) };
+  return rebuilt;
+};
+
+const applyExactConceptPlan = (context, result, seedPlan = null) => {
+  const players = Array.isArray(context?.players) ? context.players : [];
+  const family = classifySolverContext(context);
+  const extras = family.family === 'rating_quota' && Array.isArray(context.exactPlannerConceptPool)
+    ? context.exactPlannerConceptPool.filter(isConceptPlayer).slice(0, 2000) : [];
+  if (![...players, ...extras].some((player) => isConceptPlayer(player))) return result;
+  const startedAt = Date.now();
+  const globalDeadlineAt = toNumber(context?.optimize?.globalDeadlineAt) ?? Infinity;
+  const deadlineAt = Math.min(globalDeadlineAt - 1000, startedAt + EXACT_PLAN_BUDGET_MS);
+  const diagnostics = { attempted: true };
+  const attach = (target, extra = {}) => {
+    if (target && typeof target === "object") {
+      target.stats = {
+        ...(target.stats || {}),
+        exactPlanner: { ...diagnostics, ...extra, ms: Date.now() - startedAt },
+      };
+    }
+    return target;
+  };
+  if (Date.now() >= deadlineAt) return attach(result, { skipped: "rebuild_budget_reserved" });
+  let spec;
+  try {
+    spec = buildExactPlanSpec(context);
+  } catch (error) {
+    return attach(result, { skipped: "spec_error", error: String(error?.message ?? error) });
+  }
+  const merged = [...new Map([...extras, ...players].map(p => [String(p.id), p])).values()];
+  const normalized = buildSolverContext({ ...context, players: merged }).players;
+  diagnostics.heuristicPlayerCount = players.length;
+  diagnostics.plannerPlayerCount = normalized.length;
+  diagnostics.extraPoolTruncated = (context.exactPlannerConceptPool?.length ?? 0) > extras.length && family.family === 'rating_quota';
+  const byId = new Map(normalized.map((player) => [String(player.id), player]));
+  let pool = spec ? normalized.filter((player) => spec.gates.every((gate) => gate(player))) : normalized;
+  const heuristicSquad = result?.solutions?.length ? readResultSquad(result, byId) : null;
+  const heuristicCost = heuristicSquad ? squadPlanCost(heuristicSquad) : null;
+  const heuristicOwnedOnly =
+    Boolean(heuristicSquad) && !heuristicSquad.some((player) => isConceptPlayer(player));
+  const minSaving = toNumber(context?.filters?.conceptSwapMinSaving) ?? 0;
+  if (heuristicOwnedOnly && !(minSaving > 0)) {
+    return attach(result, { skipped: "owned_solution_kept" });
+  }
+  let plan;
+  if (!spec) {
+    plan = searchConstrainedConceptPlan(context, pool,
+      Math.min(seedPlan?.cost ?? Infinity, heuristicCost == null ? Infinity : heuristicCost - (heuristicOwnedOnly ? minSaving : 0)),
+      deadlineAt, heuristicSquad);
+    if (seedPlan?.players && (!plan?.players || seedPlan.cost < plan.cost) &&
+      (heuristicCost == null || seedPlan.cost < heuristicCost - (heuristicOwnedOnly ? minSaving : 0))) plan = seedPlan;
+    diagnostics.method = plan?.method ?? "bounded_enumeration";
+  } else {
+    plan = planCheapestSquad({
+      players: pool,
+      squadSize: spec.squadSize,
+      ratingTarget: spec.ratingTarget,
+      quotas: spec.quotas,
+      costOf: exactPlanCost,
+      deadlineAt,
+      upperBound: heuristicCost != null ? heuristicCost - (heuristicOwnedOnly ? minSaving : 0) : Infinity,
+    });
+  }
+  diagnostics.heuristicCost = heuristicCost == null ? null : Math.round(heuristicCost);
+  diagnostics.termination = plan?.termination ?? (plan?.timedOut ? 'time_budget' : 'completed');
+  if (!plan?.players) {
+    return attach(result, { skipped: plan?.unsupportedReason ?? (plan?.timedOut ? "timed_out" : spec ? "no_cheaper_plan" : "no_improvement_in_bounded_search") });
+  }
+  diagnostics.planCost = Math.round(plan.cost);
+  diagnostics.objectiveIncludesPurchaseFriction = EXACT_PLAN_PURCHASE_FRICTION;
+  diagnostics.timedOut = Boolean(plan.timedOut);
+  const planConcepts = plan.players.filter((player) => isConceptPlayer(player)).length;
+  if (heuristicOwnedOnly) {
+    // An owned-only answer stands unless buying saves the user's set margin.
+    if (
+      !planConcepts ||
+      heuristicCost == null ||
+      heuristicCost - plan.cost < minSaving
+    ) {
+      return attach(result, { skipped: "owned_solution_kept" });
+    }
+    diagnostics.valueSwap = {
+      ownedValue: Math.round(heuristicCost),
+      planCost: Math.round(plan.cost),
+      minSaving,
+    };
+  }
+  const rebuilt = solveSquadHeuristic({
+    ...context,
+    players: plan.players,
+    optimize: { ...(context?.optimize || {}), restartTimeBudgetMs: 1500 },
+  });
+  if (!rebuilt?.solutions?.length || !rebuilt?.stats?.solved) {
+    return attach(result, { skipped: "plan_failed_validation" });
+  }
+  return attach(rebuilt, { used: true, conceptCount: planConcepts,
+    optimality: (!spec && pool.length > 22) || plan.timedOut ? "bounded_search" : "proven_within_priced_input_pool" });
+};
+
+// A seeded solve picks from R2 catalogue facts and EA-checks only the chosen
+// cards. Its rating/quota proof covers the whole catalogue window and holds for
+// the rebuilt squad when that squad costs exactly what the proof found.
+const seedProofScope = (provisional, family, squad) => {
+  const objective = planCostBreakdown(squad).objective;
+  return provisional && family.family === 'rating_quota' && provisional.fingerprint === family.fingerprint &&
+    objective != null && Math.abs(objective - provisional.objective) < 1
+    ? { kind: 'restricted_pool', poolSize: provisional.poolSize, family: family.family, fingerprint: family.fingerprint,
+      facts: 'catalogue_with_verified_selection' } : null;
+};
+
+export const solveSquad = (context) => {
+  const startedAt = Date.now();
+  let incumbentAudit = null;
+  const requested = Math.max(1000, toNumber(context?.optimize?.restartTimeBudgetMs) ?? 30000);
+  const globalDeadlineAt = Math.min(toNumber(context?.optimize?.globalDeadlineAt) ?? Infinity, startedAt + requested + 3000);
+  const bounded = { ...context, players: buildSolverContext(context).players, optimize: { ...context?.optimize, globalDeadlineAt } };
+  const family = classifySolverContext(bounded);
+  const exactExtras = family.family === 'rating_quota' ? (bounded.exactPlannerConceptPool ?? []).filter(isConceptPlayer).slice(0, 2000) : [];
+  const all = buildSolverContext({ ...bounded, players: [...new Map([...exactExtras, ...bounded.players].map(p => [String(p.id), p])).values()] }).players;
+  const finish = result => {
+    const byId = new Map(all.map(p => [String(p.id), p]));
+    const squad = readResultSquad(result, byId) ?? [];
+    const valid = Boolean(result?.solved && squad.length && validateSquad({ ...bounded, players: squad }).valid);
+    const proof = result?.stats?.exactPlanner;
+    const compiled = compileConstraintSet(bounded.requirementsNormalized ?? [], { fallbackSquadSize: bounded.requiredPlayers ?? 11 });
+    const termination = compiled.unsupportedRules.length || compiled.malformedRules?.length || proof?.skipped === 'unsupported_quota_space'
+      ? 'unsupported_model' : proof?.timedOut || proof?.skipped === 'timed_out' || proof?.skipped === 'rebuild_budget_reserved' || Date.now() >= globalDeadlineAt
+      ? proof?.termination === 'state_budget' ? 'state_budget' : 'time_budget' : 'completed';
+    result.stats = { ...result.stats, ...incumbentAudit, solverFamily: family,
+      totalSolveMs: Date.now() - startedAt,
+      costBreakdown: valid ? planCostBreakdown(squad) : { ...planCostBreakdown([]), complete: false, objective: null },
+      searchOutcome: { valid, termination,
+        proofScope: !valid ? null : bounded.solverCoverage?.seed ? seedProofScope(bounded.solverCoverage.seed.provisionalProof, family, squad)
+          : proof?.used === true && proof?.optimality === 'proven_within_priced_input_pool'
+          ? { kind: 'restricted_pool', poolSize: proof.plannerPlayerCount ?? all.length, family: family.family, fingerprint: family.fingerprint } : null,
+        coverage: { catalogueTruncated: true, verifiedFraction: null,
+          quoteEligible: all.filter(p => isConceptPlayer(p) && exactPlanCost(p) != null).length,
+          ...(bounded.solverCoverage ?? {}) } } };
+    const outcome = result.stats.searchOutcome;
+    outcome.message = valid ? squad.every(p => !isConceptPlayer(p)) ? 'Valid owned squad; no purchases needed.'
+      : outcome.proofScope ? 'Valid squad; lowest estimated cost within the checked pool.' : 'Valid squad; cheaper options not proved.'
+      : termination === 'unsupported_model' ? 'Some requirements are not supported by this search.'
+      : termination === 'time_budget' || termination === 'state_budget' ? 'No valid squad found before the search limit.'
+      : 'No valid squad found in the checked player pool.';
+    return result;
+  };
+  let seedPlan = null;
+  if (bounded.players.length > 22 && bounded.players.every(isConceptPlayer) &&
+    bounded.requirementsNormalized?.some(rule => rule.type === "chemistry_points" || rule.type === "all_players_chemistry_points")) {
+    seedPlan = searchConstrainedConceptPlan(bounded, bounded.players, Infinity, Math.min(globalDeadlineAt, Date.now() + 500));
+    if (seedPlan?.players) {
+      const floor = bounded.players.map(exactPlanCost).filter(Number.isFinite).sort((a, b) => a - b)
+        .slice(0, seedPlan.players.length).reduce((sum, cost) => sum + cost, 0);
+      // Only a validated plan attaining a global relaxed cost lower bound can
+      // bypass the restarts. Otherwise compare it with the normal incumbent.
+      if (seedPlan.cost <= floor) {
+        const result = solveSquadHeuristic({ ...bounded, players: seedPlan.players });
+        if (result?.solved) {
+          result.stats.exactPlanner = { attempted: true, used: true, method: "linked_cost_lower_bound",
+            planCost: Math.round(seedPlan.cost), objectiveIncludesPurchaseFriction: EXACT_PLAN_PURCHASE_FRICTION,
+            optimality: "proven_within_priced_input_pool", ms: Date.now() - startedAt };
+          return finish(result);
+        }
+      }
+    }
+  }
+  let incumbentResult = null;
+  const incumbentIds = context?.optimize?.incumbentPlayerIds;
+  if (Array.isArray(incumbentIds) && incumbentIds.length) {
+    const byId = new Map(all.map(p => [String(p.id), p]));
+    const previous = incumbentIds.map(id => byId.get(String(id)));
+    if (previous.every(Boolean) && validateSquad({ ...bounded, players: previous }).valid && squadPlanCost(previous) != null) {
+      const rebuilt = solveSquadHeuristic({ ...bounded, players: previous });
+      if (rebuilt?.solved) incumbentResult = rebuilt;
+      seedPlan = { players: previous, cost: squadPlanCost(previous), timedOut: true };
+      incumbentAudit = rebuilt?.solved ? { incumbentAccepted: true } : { incumbentRejected: 'rebuild_failed' };
+    } else incumbentAudit = { incumbentRejected: 'missing_invalid_or_unpriced' };
+  }
+  let result = solveSquadHeuristic(bounded);
+  if (incumbentResult) {
+    const byId = new Map(all.map(p => [String(p.id), p]));
+    const current = readResultSquad(result, byId), previous = readResultSquad(incumbentResult, byId);
+    if (!current || squadPlanCost(current) == null || squadPlanCost(previous) < squadPlanCost(current)) result = incumbentResult;
+  }
+  return finish(completeUnsolvedSquad(bounded, applyExactConceptPlan(bounded, result, seedPlan), globalDeadlineAt));
+};
+
+// ---------------------------------------------------------------------------
+// Independent final validation of an actual squad. Used after acquisition
+// reconciliation (concepts replaced by purchased items) so readiness is bound
+// to the real items rather than to a remaining-concept count.
+
+export const validateSquad = ({
+  players = [],
+  requirementsNormalized = [],
+  squadSlots = null,
+  requiredPlayers = null,
+  filters = {},
+  eligibilityOperation = null,
+} = {}) => {
+  const squad = normalizePlayers(players);
+  const fallbackSquadSize = toNumber(requiredPlayers) ?? DEFAULT_SQUAD_SIZE;
+  const operation = resolveEligibilityOperation({
+    eligibilityOperation,
+    requirementsNormalized,
+  });
+  const compiled = compileConstraintSet(requirementsNormalized || [], {
+    fallbackSquadSize,
+  });
+  const problems = [];
+  for (const rule of compiled.unsupportedRules) {
+    problems.push({ type: "unsupported", label: rule?.label ?? rule?.keyName ?? null });
+  }
+  for (const rule of compiled.malformedRules || []) {
+    problems.push({ type: "malformed", label: rule?.label ?? rule?.keyName ?? null });
+  }
+  const rules = normalizeRules(requirementsNormalized || [], null, null, compiled);
+  const squadSize = getSquadSize(rules, fallbackSquadSize);
+  const structuralFailures = [];
+  if (squad.length !== squadSize) {
+    structuralFailures.push({
+      type: "players_in_squad",
+      op: "exact",
+      count: squadSize,
+      label: `Number of players: ${squadSize}`,
+    });
+  }
+  if (hasDuplicateDefinitions(squad, squadSize)) {
+    structuralFailures.push({
+      type: "duplicate_definition",
+      label: "Duplicate player definitions",
+    });
+  }
+  const preserveOccupiedSlots = toBooleanSetting(filters?.preserveOccupiedSlots, false);
+  for (const id of collectMandatorySlotPlayerIds(squadSlots, preserveOccupiedSlots)) {
+    if (!squad.some((player) => String(player?.id) === id)) {
+      structuralFailures.push({
+        type: "locked_player",
+        value: id,
+        label: `Locked player ${id} is missing`,
+      });
+    }
+  }
+  const chemistryRules = rules.filter(
+    (rule) =>
+      rule.type === "chemistry_points" ||
+      rule.type === "all_players_chemistry_points",
+  );
+  const slots = normalizeSlotsForChemistry(squadSlots, squadSize, {
+    preserveOccupiedSlots,
+  });
+  // Without slot positions chemistry cannot be established; evaluateRule then
+  // reports the chemistry rule as failing instead of assuming it is met.
+  const chemistry =
+    chemistryRules.length && slots.length >= squadSize
+      ? computeChemistryEval(squad, slots, squadSize)
+      : null;
+  const evalCtx = { checkChemistry: chemistryRules.length > 0, chemistry };
+  const ruleResults = rules
+    .filter((rule) => !isStructuralRequirement(rule.raw))
+    .map((rule) => evaluateRule(rule, squad, squadSize, evalCtx));
+  let requirementFailures;
+  if (operation === "OR" && ruleResults.length) {
+    requirementFailures = ruleResults.some((failed) => failed == null)
+      ? []
+      : ruleResults;
+  } else {
+    requirementFailures = ruleResults.filter((failed) => failed != null);
+  }
+  const failingRequirements = [
+    ...problems,
+    ...structuralFailures,
+    ...requirementFailures,
+  ];
+  const conceptCount = squad.filter((player) => isConceptPlayer(player)).length;
+  const valid = failingRequirements.length === 0;
+  return {
+    valid,
+    submitReady: valid && conceptCount === 0,
+    conceptCount,
+    squadSize,
+    eligibilityOperation: operation,
+    failingRequirements,
+    chemistry: chemistry
+      ? {
+          totalChem: chemistry.totalChem,
+          minChem: chemistry.minChem,
+          slotToPlayerIndex: chemistry.slotToPlayerIndex,
+        }
+      : null,
+  };
 };

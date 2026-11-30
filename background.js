@@ -3,16 +3,13 @@ const SOLVER_PORT_NAME = "EA_SOLVER_PORT";
 const WORKER_RESPONSE = "SOLVER_WORKER_RESPONSE";
 const BRIDGE_INJECT_REQUEST = "EA_PAGE_BRIDGE_INJECT";
 const PRICE_BRIDGE_REQUEST = "EA_DATA_PRICE_REQUEST";
+const PURCHASE_BRIDGE_REQUEST = "EA_DATA_PURCHASE_RECEIPT_REQUEST";
 const FUTGG_PLAYERS_BRIDGE_REQUEST = "EA_DATA_FUTGG_PLAYERS_REQUEST";
 const ALLOWED_BRIDGE_INJECT_PATHS = new Set(["page/ea-data-bridge.js", "page/autopilot-settings-controls.js", "page/autopilot-settings-tab.js"]);
 const EA_WEBAPP_URL_RE =
   /^https:\/\/www\.ea\.com(?:\/[^/?#]+)?\/ea-sports-fc\/ultimate-team\/web-app(?:\/|$)/i;
 const FUT_PLAYERS_API_URL = "https://www.fut.gg/api/fut/players/v2/27/";
-const FUT_PRICE_CACHE_TTL_MS = 10 * 60 * 1000;
-const FUT_PRICE_BATCH_SIZE = 1000;
 const FUT_PRICE_MAX_IDS_PER_REQUEST = 1000;
-const FUT_PRICE_FETCH_TIMEOUT_MS = 10000;
-const FUT_PRICE_RETRY_DELAY_MS = 900;
 const FUT_PLAYERS_FETCH_TIMEOUT_MS = 12000;
 const FUT_PLAYERS_MIN_GAP_MS = 700;
 const FUT_PLAYERS_MAX_PAGES = 5;
@@ -31,10 +28,23 @@ const FUT_PLAYERS_ALLOWED_FILTERS = new Set([
 import {
   buildSolverContext,
   solveSquad,
+  validateSquad,
+  classifySolverContext,
 } from "./solver/solver.js?v=2026-02-22d";
 import { solvePointsChallenge } from "./solver/points-solver.js";
 import { createFutggPriceClient } from "./page/futgg-prices.js";
-const futggPriceClient = createFutggPriceClient();
+import { boundCatalogueResponse } from "./page/futgg-catalogue.js";
+import { createConceptPurchaseJournal } from "./page/concept-purchase-journal.js";
+const purchaseJournal = createConceptPurchaseJournal({ storage: {
+  async get(key) { return (await chrome.storage.local.get(key))[key]; },
+  async set(key, value) { await chrome.storage.local.set({ [key]: value }); },
+} });
+const futggPriceClient = createFutggPriceClient({
+  storage: chrome.storage?.local ? {
+    async get(key) { return (await chrome.storage.local.get(key))[key]; },
+    async set(key, value) { await chrome.storage.local.set({ [key]: value }); },
+  } : null,
+});
 
 console.log("[EA Data] Background loaded", {
   mode: "direct",
@@ -58,6 +68,44 @@ try {
   });
 } catch {}
 
+// Compact copy of what a solution was validated against, so later readiness
+// decisions (after buying concepts) can revalidate the actual squad.
+const compactSlotForValidation = (slot, index) => {
+  if (!slot || typeof slot !== "object") return null;
+  const itemId = slot?.item && typeof slot.item === "object" ? slot.item.id ?? null : null;
+  const concept = Boolean(slot?.item?.concept || slot?.item?.isConcept === true);
+  return {
+    slotIndex: slot.slotIndex ?? slot.index ?? index,
+    positionName: slot.positionName ?? slot.positionTypeName ?? slot.position ?? null,
+    isLocked: slot.isLocked ?? null,
+    isEditable: slot.isEditable ?? null,
+    isBrick: slot.isBrick ?? null,
+    isValid: slot.isValid ?? null,
+    item: itemId == null ? null : { id: itemId, concept },
+  };
+};
+
+const attachValidationContext = (result, payload, context) => {
+  if (!result || typeof result !== "object") return result;
+  const validationContext = {
+      requirementsNormalized: Array.isArray(payload?.requirementsNormalized)
+        ? payload.requirementsNormalized
+        : [],
+      squadSlots: Array.isArray(payload?.squadSlots)
+        ? payload.squadSlots.map(compactSlotForValidation)
+        : null,
+      requiredPlayers: payload?.requiredPlayers ?? null,
+      filters: {
+        preserveOccupiedSlots: Boolean(context?.filters?.preserveOccupiedSlots),
+      },
+      eligibilityOperation: context?.eligibilityOperation ?? "AND",
+  };
+  return {
+    ...result,
+    stats: { ...(result.stats || {}), validationContext },
+  };
+};
+
 const handleSolverRequest = async (message, sendResponse) => {
   const payload = message?.payload || null;
   const workerType = payload?.type ?? "SOLVE";
@@ -70,7 +118,14 @@ const handleSolverRequest = async (message, sendResponse) => {
     if (workerType === "SOLVE") {
       const context = buildSolverContext(workerPayload || {});
       const result = solveSquad(context);
-      sendResponse({ ok: true, data: result });
+      sendResponse({
+        ok: true,
+        data: attachValidationContext(result, workerPayload || {}, context),
+      });
+      return;
+    }
+    if (workerType === "VALIDATE") {
+      sendResponse({ ok: true, data: validateSquad(workerPayload || {}) });
       return;
     }
     if (workerType === "SOLVE_POINTS") {
@@ -146,8 +201,6 @@ const handleBridgeInjectRequest = async (message, sender, sendResponse) => {
   }
 };
 
-const futPriceCache = new Map();
-let futPriceQueue = Promise.resolve();
 let futPlayersQueue = Promise.resolve();
 let futPlayersLastFetchAt = 0;
 
@@ -174,129 +227,22 @@ const paceFutPlayersFetch = async () => {
   futPlayersLastFetchAt = Date.now();
 };
 
-const markFutPriceBatchMissing = (ids, reason = null, platform = "console") => {
-  const now = Date.now();
-  for (const id of ids || []) {
-    futPriceCache.set(`${platform}:${id}`, {
-      eaId: String(id),
-      price: null,
-      missing: true,
-      error: reason ? String(reason) : null,
-      cachedAt: now,
-    });
-  }
-};
 
-const fetchFutPriceBatchOnce = async (ids, platform = "console") => {
-  const prices = await futggPriceClient.getPrices(ids, platform);
-  const now = Date.now();
-  for (const id of ids) {
-    futPriceCache.set(`${platform}:${id}`, {
-      ...(prices.get(String(id)) ?? { eaId: String(id), platform, price: null, missing: true }),
-      cachedAt: now,
-    });
-  }
-};
 
-const fetchFutPriceBatch = async (ids, platform = "console") => {
+
+const handlePriceRequest = async (message, sendResponse) => {
   try {
-    await fetchFutPriceBatchOnce(ids, platform);
-    return { ok: true, ids };
-  } catch (firstError) {
-    try {
-      await delayMs(FUT_PRICE_RETRY_DELAY_MS);
-      await fetchFutPriceBatchOnce(ids, platform);
-      return { ok: true, ids, retried: true };
-    } catch (secondError) {
-      const message =
-        secondError?.name === "AbortError"
-          ? "FUT.GG price request timed out"
-          : secondError?.message || firstError?.message || "FUT.GG price request failed";
-      markFutPriceBatchMissing(ids, message, platform);
-      return { ok: false, ids, error: message };
-    }
+    const ids = normalizePriceIds(message?.payload?.ids);
+    const platform = message?.payload?.platform;
+    if (platform !== "console" && platform !== "pc") throw new Error("Select an EA persona before requesting prices");
+    const operation = message?.payload?.operation === "refresh" ? "refresh" : "read";
+    const result = await futggPriceClient.readPrices(ids, platform, { operation });
+    sendResponse({ ok: true, data: result });
+  } catch (error) {
+    sendResponse({ ok: false, error: {
+      code: "FUT_PRICE_REQUEST_FAILED", message: error?.message || "Price request failed",
+    } });
   }
-};
-
-const handlePriceRequest = (message, sendResponse) => {
-  const ids = normalizePriceIds(message?.payload?.ids);
-  const platform = message?.payload?.platform === "pc" ? "pc" : "console";
-  const requestId = message?.payload?.requestId ?? null;
-  const now = Date.now();
-  const missing = ids.filter((id) => {
-    const cached = futPriceCache.get(`${platform}:${id}`);
-    const cachedAt = Number(cached?.cachedAt) || 0;
-    return !cached || Boolean(cached.error) || now - cachedAt > FUT_PRICE_CACHE_TTL_MS;
-  });
-  console.log("[EA Data] Price request received", {
-    requestId,
-    requestedCount: ids.length,
-    missingCount: missing.length,
-  });
-
-  futPriceQueue = futPriceQueue
-    .catch(() => {})
-    .then(async () => {
-      const errors = [];
-      for (let index = 0; index < missing.length; index += FUT_PRICE_BATCH_SIZE) {
-        const batch = missing.slice(index, index + FUT_PRICE_BATCH_SIZE);
-        if (!batch.length) continue;
-        console.log("[EA Data] Price batch start", {
-          requestId,
-          batchIndex: Math.floor(index / FUT_PRICE_BATCH_SIZE) + 1,
-          batchCount: batch.length,
-          ids: batch,
-        });
-        const batchResult = await fetchFutPriceBatch(batch, platform);
-        console.log("[EA Data] Price batch done", {
-          requestId,
-          ok: Boolean(batchResult?.ok),
-          batchCount: batch.length,
-          error: batchResult?.error ?? null,
-        });
-        if (!batchResult?.ok) {
-          errors.push({
-            ids: batch,
-            message: batchResult?.error ?? "FUT.GG price request failed",
-          });
-        }
-      }
-      const prices = {};
-      for (const id of ids) {
-        const cached = futPriceCache.get(`${platform}:${id}`);
-        if (cached) prices[id] = cached;
-      }
-      console.log("[EA Data] Price request complete", {
-        requestId,
-        requestedCount: ids.length,
-        returnedCount: Object.keys(prices).length,
-        errorCount: errors.length,
-      });
-      sendResponse({
-        ok: true,
-        data: {
-          prices,
-          requestedCount: ids.length,
-          fetchedCount: missing.length,
-          errorCount: errors.length,
-          errors,
-          cacheTtlMs: FUT_PRICE_CACHE_TTL_MS,
-        },
-      });
-    })
-    .catch((error) => {
-      console.log("[EA Data] Price request failed", {
-        requestId,
-        message: error?.message || String(error),
-      });
-      sendResponse({
-        ok: false,
-        error: {
-          code: "FUT_PRICE_REQUEST_FAILED",
-          message: error?.message || "FUT.GG price request failed",
-        },
-      });
-    });
 };
 
 const normalizeFutPlayersRequest = (payload = {}) => {
@@ -367,17 +313,37 @@ const fetchFutPlayersPage = async ({
     clearTimeout(timeoutId);
   }
   if (!response.ok)
-    throw new Error(`FUT.GG players request failed (${response.status})`);
+    throw new Error(`Player catalogue request failed (${response.status})`);
   const json = await response.json();
   const rows = (Array.isArray(json?.data) ? json.data : []).filter(row => String(row?.game) === "27");
-  const prices = rows.length ? await futggPriceClient.getPrices(rows.map(row => String(row.eaId)), platform) : new Map();
-  return { ...json, data: rows.map(row => ({ ...row, ...prices.get(String(row.eaId)) })) };
+  // Catalog discovery must remain available when the independent quote feed fails.
+  // Consumers enrich the resulting identities through the price bridge separately.
+  return { ...json, data: rows };
 };
 
 const handleFutPlayersRequest = (message, sendResponse) => {
+  if (message?.payload?.operation === "catalogue") {
+    const input = message.payload;
+    futggPriceClient.queryCatalogue({
+      platform: input.platform,
+      requirementsNormalized: Array.isArray(input.requirementsNormalized) ? input.requirementsNormalized.slice(0, 100) : [],
+      squadSlots: Array.isArray(input.squadSlots) ? input.squadSlots.slice(0, 11) : [],
+      ownedDefinitionIds: Array.isArray(input.ownedDefinitionIds) ? input.ownedDefinitionIds.slice(0, 30000) : [],
+      filters: input.filters && typeof input.filters === "object" ? input.filters : {},
+      limit: input.limit,
+      eligibilityOperation: input.eligibilityOperation,
+      cachedDefinitionIds: Array.isArray(input.cachedDefinitionIds) ? input.cachedDefinitionIds.slice(0, 1500) : [],
+    }).then(data => sendResponse({ ok: true, data: boundCatalogueResponse({ ...data, solverFamily: classifySolverContext({
+      requirementsNormalized: Array.isArray(input.requirementsNormalized) ? input.requirementsNormalized.slice(0, 100) : [],
+      squadSlots: Array.isArray(input.squadSlots) ? input.squadSlots.slice(0, 11) : [],
+      filters: input.filters && typeof input.filters === 'object' ? input.filters : {},
+      requiredPlayers: input.requiredPlayers, eligibilityOperation: input.eligibilityOperation }) }) })).catch(error => sendResponse({ ok: false,
+      error: { code: "R2_CATALOGUE_FAILED", message: error?.message || "Catalogue unavailable" } }));
+    return;
+  }
   const requestId = message?.payload?.requestId ?? null;
   const params = normalizeFutPlayersRequest(message?.payload ?? {});
-  console.log("[EA Data] FUT.GG players request received", {
+  console.log("[EA Data] Player catalogue request received", {
     requestId,
     pages: params.pages,
     rarityIds: params.rarityIds,
@@ -405,7 +371,7 @@ const handleFutPlayersRequest = (message, sendResponse) => {
             });
             const pageRows = Array.isArray(json?.data) ? json.data : [];
             rows.push(...pageRows);
-            console.log("[EA Data] FUT.GG players page", {
+            console.log("[EA Data] Player catalogue page", {
               requestId,
               rarityId,
               page,
@@ -442,13 +408,22 @@ const handleFutPlayersRequest = (message, sendResponse) => {
         ok: false,
         error: {
           code: "FUTGG_PLAYERS_REQUEST_FAILED",
-          message: error?.message || "FUT.GG players request failed",
+          message: error?.message || "Player catalogue request failed",
         },
       });
     });
 };
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === PURCHASE_BRIDGE_REQUEST) {
+    if (sender?.id !== chrome.runtime.id || !EA_WEBAPP_URL_RE.test(sender?.url || sender?.tab?.url || "")) {
+      sendResponse({ ok: false, error: { message: "Invalid purchase recovery origin" } });
+      return false;
+    }
+    purchaseJournal.request(message.payload).then(data => sendResponse({ ok: true, data }),
+      error => sendResponse({ ok: false, error: { message: error?.message || "Purchase recovery failed" } }));
+    return true;
+  }
   if (message?.type === BRIDGE_INJECT_REQUEST) {
     handleBridgeInjectRequest(message, sender, sendResponse);
     return true;

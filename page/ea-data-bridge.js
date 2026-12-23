@@ -6186,6 +6186,17 @@
     return lookup;
   };
 
+  const hasTransferListPlayer = (ids, playerById) => {
+    const transferPile = resolveItemPileEnum().TRANSFER ?? 5;
+    return (ids || []).some((id) => {
+      const player =
+        playerById?.get?.(String(id)) ??
+        playerById?.get?.(id) ??
+        playerById?.[id];
+      return player?.pile === transferPile;
+    });
+  };
+
   const lookupHasAllIds = (lookup, ids = []) => {
     if (!(lookup instanceof Map)) return false;
     for (const id of ids || []) {
@@ -6660,7 +6671,8 @@
       }),
       includeUnassigned: usesUnassignedLookup,
       refreshUnassigned: usesUnassignedLookup,
-      includeTransfer: usesUnassignedLookup,
+      includeTransfer:
+        usesUnassignedLookup || hasTransferListPlayer(ids, playerById),
       excludeActiveSquad:
         usesUnassignedLookup || usesActiveSquadLookup ? false : true,
     };
@@ -7603,6 +7615,17 @@
       }
     }
 
+    // EA won't save a squad with concepts in it (475)
+    if (conceptIds.length) {
+      return {
+        ok: false,
+        reason: "IDS_MISSING",
+        missingIds: conceptIds.concat(missingIds),
+        conceptIds,
+        appliedCount: 0,
+      };
+    }
+
     if (!applyLookup.size) {
       return {
         ok: false,
@@ -7644,6 +7667,20 @@
       slotSolution ?? null,
       preserveExistingValid,
     );
+    // same thing if a card got lost while moving to the club
+    const lostIds = playersForSet
+      .filter((item) => item?.id && !experimentIsRealItem(item))
+      .map((item) => item.id);
+    if (lostIds.length) {
+      return {
+        ok: false,
+        reason: "IDS_MISSING",
+        missingIds: lostIds,
+        conceptIds,
+        appliedCount: 0,
+        mutated: true,
+      };
+    }
     liveSquad.removeAllItems?.();
     liveSquad.setPlayers(playersForSet, true);
 
@@ -7771,11 +7808,14 @@
         null;
       return Boolean(player?.isActiveSquadDef);
     });
+    const includeTransfer =
+      usesUnassignedLookup || hasTransferListPlayer(ids, playerById);
     const warmLookup = readWarmApplyLookup(lookupKey, ids);
     const lookupOptions = {
       ...createApplyLookupOptions(),
       includeUnassigned: usesUnassignedLookup,
       refreshUnassigned: usesUnassignedLookup,
+      includeTransfer,
       excludeActiveSquad:
         usesUnassignedLookup || usesActiveSquadLookup ? false : true,
     };
@@ -7790,6 +7830,7 @@
             ...createTargetedApplyLookupOptions(),
             includeUnassigned: usesUnassignedLookup,
             refreshUnassigned: usesUnassignedLookup,
+            includeTransfer,
             excludeActiveSquad:
               usesUnassignedLookup || usesActiveSquadLookup ? false : true,
           },
